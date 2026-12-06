@@ -235,11 +235,13 @@ services:
 CLOUD_SUITE_PAYLOAD_0
     cat > "$scratch/simplecloud.py" <<'CLOUD_SUITE_PAYLOAD_1'
 #!/usr/bin/env python3
+import errno
 import os
 import html
 import hmac
 import base64
 import shutil
+import stat
 import urllib.parse
 import cgi
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
@@ -665,13 +667,29 @@ function uploadFiles() {{
             action = params.get("action", [""])[0]
 
             if action == "delete":
-                target = safe_name(params.get("target", [""])[0])
-                if target:
-                    dest = os.path.join(full, target)
-                    if os.path.isfile(dest):
-                        os.remove(dest)
-                    elif os.path.isdir(dest):
+                target = params.get("target", [""])[0]
+                if not target or target in (".", "..") or os.path.basename(target) != target or "\0" in target:
+                    self.send_error(400, explain="删除失败，文件名无效。")
+                    return
+                dest = os.path.join(full, target)
+                try:
+                    if stat.S_ISDIR(os.lstat(dest).st_mode):
                         shutil.rmtree(dest)
+                    else:
+                        os.unlink(dest)
+                except FileNotFoundError:
+                    if os.path.lexists(dest):
+                        self.send_error(409, explain="删除过程中目录内容发生变化，请刷新后确认剩余文件。")
+                        return
+                except OSError as exc:
+                    self.log_error("Cannot delete %r: %s", dest, exc)
+                    if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
+                        self.send_error(403, explain="删除未完成，请刷新后确认剩余文件，并检查网盘写权限或磁盘是否为只读。")
+                    elif exc.errno in (errno.EBUSY, errno.ENOTEMPTY):
+                        self.send_error(409, explain="删除未完成，文件或目录正被使用，或目录内容发生变化。请刷新后确认剩余文件。")
+                    else:
+                        self.send_error(500, explain="删除未完成，请刷新后确认剩余文件，并查看网盘服务日志。")
+                    return
 
             elif action == "mkdir":
                 dirname = safe_name(params.get("dirname", [""])[0])
