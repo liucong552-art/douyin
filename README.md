@@ -12,6 +12,8 @@ curl -fsSL 'https://raw.githubusercontent.com/liucong552-art/douyin/main/install
 - 输入 `2` 只安装抖音录播。录播服务无需域名，安装后可直接使用 `dyrec`。
 - 网盘和 Jellyfin 的初始登录信息在 `/opt/cloud-video/credentials.json`，以 root 查看。把视频上传到网盘的 `media` 目录，Jellyfin 会从这里读取视频。
 
+**上传视频**　[网页上传](#网页上传视频)支持手机和电脑，可暂停和断点续传。Windows 用户也可以用 [PowerShell 一键上传](#windows-一键上传视频)，通过 SFTP 批量传输并查看进度。
+
 ## 网盘 V1.1.2
 
 打开网盘域名并登录。右上角显示网盘所在磁盘的总容量、可用空间和使用率，包括这块磁盘上的其他数据。电脑和手机浏览器都可以操作，需要启用 JavaScript。
@@ -46,6 +48,34 @@ curl -fsSL 'https://raw.githubusercontent.com/liucong552-art/douyin/main/install
 - 刷新、关闭网页或手机后台休眠可能中断上传。重新登录同一网盘、进入原目录，选择原文件即可续传。浏览器会重新读取本地文件校验内容。即使后面的分片先传完，也只需补传未确认的分片。更改文件名、目标目录或文件内容会产生新任务。
 - 每个分片为 16 MiB。未完成的分片保存在网盘根目录下的内部目录 `.simplecloud-uploads-v1`，不进入 Jellyfin 媒体库。服务每小时检查一次，清理超过 7 天无活动的上传记录和临时文件。若磁盘空间不足，请取消不需要的上传或先释放空间。
 - 完成时服务器会逐片复核 SHA-256，再将文件移入目标目录。网盘根目录与目标目录需要位于同一挂载点，默认安装即满足此条件。
+
+## Windows 一键上传视频
+
+在装有 OpenSSH 客户端的 Windows 10/11 电脑上打开 **PowerShell**，复制下面一整行运行。支持 Windows PowerShell 5.1 和 PowerShell 7，无需管理员权限。
+
+```powershell
+& { $e=[Console]::OutputEncoding; try { [Console]::OutputEncoding=[Text.UTF8Encoding]::new(); & ([scriptblock]::Create([Text.Encoding]::UTF8.GetString([Net.WebClient]::new().DownloadData('https://raw.githubusercontent.com/liucong552-art/douyin/9fdc21daebff154f8cdcff5a75893db72d590cc5/Upload-Video.ps1')).TrimStart([char]65279))) -SaveCopy } finally { [Console]::OutputEncoding=$e } }
+```
+
+命令从本仓库下载并运行[固定版本的上传脚本](https://github.com/liucong552-art/douyin/blob/9fdc21daebff154f8cdcff5a75893db72d590cc5/Upload-Video.ps1)，自动保存一份带版本标识的 `.ps1` 文件。优先保存在固定磁盘 `D:\DouyinUpload`，没有固定 D 盘时保存在 `%LOCALAPPDATA%\DouyinUpload`。
+
+1. 出现 **SSH 命令** 提示后，粘贴你自己的登录命令。每次运行都可以更换服务器、用户名、端口和密钥。下面的地址仅供示例，使用前请替换。
+   ```text
+   ssh -i $env:USERPROFILE\.ssh\id_ed25519 -p 22 ubuntu@192.0.2.10
+   ssh -i "D:\SSH Keys\server_ed25519" -p 2222 root@198.51.100.20
+   ssh user@media.example.org
+   ```
+2. 在弹窗标题中核对目标服务器。按住 Ctrl 可选择多个视频，点击 **打开** 开始上传。首次连接请先核对服务器指纹。密码或密钥口令只在 OpenSSH 提示时输入，不要粘贴私钥内容。
+3. 保留 PowerShell 窗口。右下角可查看按本机发送量估算的总进度、速度和剩余时间。关闭进度窗不影响上传。以终端显示的 **上传成功** 和服务器路径为准。
+
+每批视频都会放进独立的 `upload_日期_时间_随机码` 文件夹。未传完的文件以 `.part` 结尾，传完后恢复原名。如果传输中断，请先检查已完成的文件，只重新选择未完成的视频。
+
+**切换服务器和目录**
+
+- 支持 `ssh [-i 密钥路径] [-p 端口] 用户名@IPv4或域名`，端口默认 22。脚本只解析这些字段，不执行粘贴的命令。省略 `-i` 时由 OpenSSH 选择认证方式。
+- 默认先进入 `/opt/cloud-video/data/media`。若无法进入，会重新连接并尝试 `/data/cloud/media`，可能需要再输入一次口令。若已开始创建文件夹或传输，失败时直接停止，避免重复上传。
+- 已知实际目录时，可把上面命令里的 `-SaveCopy` 换成 `-SaveCopy -MediaPath '/data/cloud/media'`。目标应为服务器上挂载给 Jellyfin 的可写目录。账号须有创建文件夹和上传文件的权限，脚本不会修改服务器权限。
+- 可以直接重复运行一行命令。离线使用已保存的脚本时，在脚本所在文件夹打开 PowerShell，按本机脚本执行策略运行下载的文件。
 
 ## 修改网盘和视频密码
 
