@@ -104,6 +104,9 @@ install_cloud_video() {
     if ! cmp -s "$scratch/simplecloud.py" simplecloud.py; then
         install -m 0644 "$scratch/simplecloud.py" simplecloud.py
     fi
+    if ! cmp -s "$scratch/cloud.html" cloud.html; then
+        install -m 0644 "$scratch/cloud.html" cloud.html
+    fi
     (
         umask 077
         python3 - <<'PY'
@@ -130,6 +133,8 @@ if not env_file.exists():
 PY
     )
     printf 'PROXY_HTTP_BIND=%s\nPROXY_HTTPS_BIND=%s\n' "$PROXY_HTTP_BIND" "$PROXY_HTTPS_BIND" > .env
+    # Recreate only the cloud service when its bind-mounted application changes.
+    printf 'CLOUD_REVISION=%s\n' "$(cat simplecloud.py cloud.html | sha256sum | cut -d' ' -f1)" >> .env
 
     printf '%s\n' '正在启动网盘和 Jellyfin'
     docker compose up -d cloud video
@@ -195,6 +200,8 @@ services:
   cloud:
     image: python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
     command: ["python", "/app/simplecloud.py"]
+    labels:
+      simplecloud.revision: "${CLOUD_REVISION}"
     user: "10001:10001"
     env_file: cloud.env
     environment:
@@ -202,6 +209,7 @@ services:
       CLOUD_ROOT: /data/cloud
     volumes:
       - ./simplecloud.py:/app/simplecloud.py:ro
+      - ./cloud.html:/app/cloud.html:ro
       - ./data:/data/cloud
       - ./upload-tmp:/tmp
     read_only: true
@@ -235,501 +243,1078 @@ services:
 CLOUD_SUITE_PAYLOAD_0
     cat > "$scratch/simplecloud.py" <<'CLOUD_SUITE_PAYLOAD_1'
 #!/usr/bin/env python3
-import errno
-import os
-import html
-import hmac
 import base64
+import ctypes
+import errno
+import hashlib
+import hmac
+import json
+import os
+import secrets
 import shutil
 import stat
+import threading
 import urllib.parse
-import cgi
-from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 ROOT = os.environ.get("CLOUD_ROOT", "/data/cloud")
 USER = os.environ["CLOUD_USER"]
 PASS = os.environ["CLOUD_PASS"]
+PAGE = Path(__file__).with_name("cloud.html").read_bytes()
+PROTECTED = {"media", "files", "photos", "backup"}
+MAX_ITEMS = 1000
+LOCK = threading.Lock()
 
-def safe_path(url_path):
-    decoded = urllib.parse.unquote(url_path)
-    rel = decoded.lstrip("/")
-    full = os.path.realpath(os.path.join(ROOT, rel))
-    root = os.path.realpath(ROOT)
-    if not (full == root or full.startswith(root + os.sep)):
-        raise ValueError("bad path")
-    return full, rel
 
-def safe_name(name):
-    name = os.path.basename(name.strip())
-    if name in ["", ".", ".."]:
+def name(value):
+    if (not isinstance(value, str) or value in ("", ".", "..")
+            or "/" in value or "\0" in value):
+        raise ValueError("文件名无效")
+    value.encode("utf-8")
+    return value
+
+
+def relative(path):
+    if path == "":
         return ""
-    return name
+    if not isinstance(path, str):
+        raise ValueError("路径无效")
+    return "/".join(name(part) for part in path.split("/"))
 
-def human_size(n):
+
+def writable(path):
+    if path in PROTECTED:
+        raise ValueError("基础目录受保护")
+    if path.lower().endswith(".part"):
+        raise ValueError("请等待上传完成")
+
+
+@contextmanager
+def directory(path):
+    # Every component is opened relative to the previous descriptor, never via a link.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    fd = os.open(ROOT, flags)
     try:
-        n = float(n)
-    except Exception:
-        return "-"
-    for unit in ["B", "KB", "MB", "GB", "TB"]:
-        if n < 1024:
-            return f"{n:.1f} {unit}"
-        n /= 1024
-    return f"{n:.1f} PB"
+        if path:
+            for part in relative(path).split("/"):
+                child = os.open(part, flags, dir_fd=fd)
+                os.close(fd)
+                fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def version(info):
+    return f"{info.st_dev}:{info.st_ino}:{info.st_ctime_ns}:{info.st_size}"
+
+
+def listing(path, query, folders_only):
+    items = []
+    skipped = 0
+    truncated = False
+
+    def visit(current, depth):
+        nonlocal skipped, truncated
+        with directory(current) as fd, os.scandir(fd) as entries:
+            for entry in entries:
+                if len(items) >= MAX_ITEMS and query:
+                    truncated = True
+                    return
+                try:
+                    entry.name.encode("utf-8")
+                    info = entry.stat(follow_symlinks=False)
+                    folder = stat.S_ISDIR(info.st_mode)
+                    if not folder and (folders_only or not stat.S_ISREG(info.st_mode)):
+                        continue
+                    child = os.path.join(current, entry.name)
+                    if query in entry.name.casefold():
+                        items.append(dict(path=child, folder=folder,
+                                          size=None if folder else info.st_size,
+                                          modified=info.st_mtime, version=version(info),
+                                          locked=child in PROTECTED or child.lower().endswith(".part")))
+                    if query and folder:
+                        if depth < 64:
+                            visit(child, depth + 1)
+                        else:
+                            skipped += 1
+                except (OSError, UnicodeError):
+                    skipped += 1
+
+    visit(path, 0)
+    total, used, free = shutil.disk_usage(ROOT)
+    return dict(path=path, items=items, total=total, used=used, free=free,
+                skipped=skipped, truncated=truncated, limit=MAX_ITEMS)
+
+
+def failure(exc):
+    if isinstance(exc, UnicodeError):
+        return "名称编码无效"
+    if isinstance(exc, ValueError):
+        return str(exc)
+    return {
+        errno.EEXIST: "同名文件或目录已存在，未覆盖",
+        errno.ENOENT: "文件或目录不存在，请刷新",
+        errno.EACCES: "目录写权限不足，请检查上传账号与网盘权限",
+        errno.EPERM: "没有操作权限",
+        errno.EROFS: "磁盘只读",
+        errno.EBUSY: "目录正在使用",
+        errno.ENOTEMPTY: "目录内容发生变化",
+        errno.ENOTDIR: "目录无效或为符号链接",
+        errno.ELOOP: "不支持符号链接",
+        errno.ENOSPC: "磁盘空间不足",
+        errno.ENAMETOOLONG: "文件名过长",
+        errno.EXDEV: "不支持跨磁盘移动",
+    }.get(exc.errno, "操作未完成，请刷新后检查剩余文件")
+
+
+# Linux (python:3.12-slim). A separate exists() check can race an SFTP upload.
+_rename = ctypes.CDLL(None, use_errno=True).renameat2
+_rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+_rename.restype = ctypes.c_int
+
+
+def move(src, old, dst, new):
+    if _rename(src, os.fsencode(old), dst, os.fsencode(new), 1):  # RENAME_NOREPLACE
+        code = ctypes.get_errno()
+        raise OSError(code, os.strerror(code))
+
+
+def inspect_folder(parent, leaf, snapshot):
+    def on_error(exc):
+        raise exc
+
+    size = 0
+    signature = hashlib.blake2b(digest_size=16)
+    for path, dirs, files, fd in os.fwalk(leaf, dir_fd=parent, onerror=on_error):
+        if any(item.lower().endswith(".part") for item in files + dirs):
+            raise ValueError("目录含未完成的 .part 上传，请先检查")
+        if not snapshot:
+            continue
+        # Keep the walk deterministic and include nested changes in the confirmation.
+        dirs.sort()
+        for item in dirs + sorted(files):
+            info = os.stat(item, dir_fd=fd, follow_symlinks=False)
+            signature.update(os.fsencode(os.path.join(path, item)) + b"\0" + version(info).encode() + b"\0")
+            if stat.S_ISREG(info.st_mode):
+                size += info.st_size
+    return size, signature.hexdigest()
+
+
+def apply_item(action, path, expected, dest, new_name):
+    writable(path)
+    parent, leaf = os.path.split(path)
+    with directory(parent) as fd:
+        info = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+        folder = stat.S_ISDIR(info.st_mode)
+        if not folder and not stat.S_ISREG(info.st_mode):
+            raise ValueError("不支持链接或特殊文件")
+        if version(info) != expected.get("version"):
+            raise ValueError("项目已经变化，请刷新后重新选择")
+        if action == "move":
+            if parent == dest:
+                raise ValueError("已在目标目录")
+            if dest == path or dest.startswith(path + "/"):
+                raise ValueError("不能移动到自身或其子目录")
+        size, snapshot = info.st_size, None
+        if folder:
+            size, snapshot = inspect_folder(fd, leaf, action in ("preview", "delete"))
+        if action == "preview":
+            return dict(size=size, snapshot=snapshot)
+        if action == "delete":
+            if folder:
+                if snapshot != expected.get("snapshot"):
+                    raise ValueError("目录内容已经变化，请重新确认")
+                shutil.rmtree(leaf, dir_fd=fd)
+            else:
+                os.unlink(leaf, dir_fd=fd)
+        elif action == "rename":
+            writable(os.path.join(parent, new_name))
+            move(fd, leaf, fd, new_name)
+        else:
+            writable(os.path.join(dest, leaf))
+            with directory(dest) as dst:
+                move(fd, leaf, dst, leaf)
+        return {}
+
+
+def operate(current, body):
+    if not isinstance(body, dict):
+        raise ValueError("请求格式无效")
+    action = body.get("action")
+    if action == "mkdir":
+        leaf = name(body.get("name"))
+        writable(os.path.join(current, leaf))
+        with directory(current) as fd:
+            os.mkdir(leaf, mode=0o775, dir_fd=fd)
+        return {"results": []}
+    if action not in ("move", "delete", "preview", "rename"):
+        raise ValueError("操作无效")
+    items = body.get("items")
+    if not isinstance(items, list) or not 1 <= len(items) <= MAX_ITEMS:
+        raise ValueError(f"每次请选择 1 至 {MAX_ITEMS} 项")
+    if action == "rename" and len(items) != 1:
+        raise ValueError("请只选择一项改名")
+    dest = relative(body.get("dest")) if action == "move" else None
+    new_name = name(body.get("name")) if action == "rename" else None
+    paths = {}
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("无效的选择")
+        path = relative(item.get("path"))
+        if not path or (current and not path.startswith(current + "/")) or path in paths:
+            raise ValueError("目标无效或重复")
+        paths[path] = item
+    for path in paths:
+        parent = os.path.dirname(path)
+        while parent:
+            if parent in paths:
+                raise ValueError("请勿同时选择目录和其中的项目")
+            parent = os.path.dirname(parent)
+
+    results = []
+    for path, expected in paths.items():
+        try:
+            details = apply_item(action, path, expected, dest, new_name)
+            results.append(dict(path=path, **details))
+        except (ValueError, OSError) as exc:
+            results.append(dict(path=path, error=failure(exc)))
+    return {"results": results}
+
+
+def upload(current, leaf, stream, length):
+    writable(os.path.join(current, leaf))
+    temp = f".upload-{secrets.token_hex(12)}.part"
+    with directory(current) as fd:
+        with LOCK:
+            handle = os.open(temp, os.O_WRONLY | os.O_EXCL | os.O_CREAT, 0o664, dir_fd=fd)
+        try:
+            with os.fdopen(handle, "wb") as out:
+                while length:
+                    chunk = stream.read(min(length, 1024 * 1024))
+                    if not chunk:
+                        raise ValueError("上传中断")
+                    out.write(chunk)
+                    length -= len(chunk)
+            with LOCK:
+                move(fd, temp, fd, leaf)
+        finally:
+            try:
+                os.unlink(temp, dir_fd=fd)
+            except FileNotFoundError:
+                pass
+
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def auth_ok(self):
-        h = self.headers.get("Authorization", "")
-        if not h.startswith("Basic "):
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("Basic "):
             return False
         try:
-            raw = base64.b64decode(h.split(" ", 1)[1]).decode()
-            u, p = raw.split(":", 1)
-            return hmac.compare_digest(u.encode(), USER.encode()) and hmac.compare_digest(p.encode(), PASS.encode())
-        except Exception:
+            user, password = base64.b64decode(auth[6:], validate=True).split(b":", 1)
+            return hmac.compare_digest(user, USER.encode()) and hmac.compare_digest(password, PASS.encode())
+        except ValueError:
             return False
 
-    def require_auth(self):
-        self.send_response(401)
-        self.send_header("WWW-Authenticate", 'Basic realm="SimpleCloud"')
-        self.send_header("Content-Length", "0")
-        self.end_headers()
-
-    def do_GET(self):
-        if not self.auth_ok():
-            return self.require_auth()
-
-        try:
-            parsed = urllib.parse.urlparse(self.path)
-            full, rel = safe_path(parsed.path)
-        except Exception:
-            self.send_error(403)
-            return
-
-        if os.path.isfile(full):
-            size = os.path.getsize(full)
-            name = os.path.basename(full)
-            self.send_response(200)
-            self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(size))
-            self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + urllib.parse.quote(name))
-            self.end_headers()
-            with open(full, "rb") as f:
-                shutil.copyfileobj(f, self.wfile)
-            return
-
-        if not os.path.isdir(full):
-            self.send_error(404)
-            return
-
-        current = "/" + rel if rel else "/"
-        parent_rel = "/".join(rel.split("/")[:-1]) if rel else ""
-        parent_href = "/" + urllib.parse.quote(parent_rel) if parent_rel else "/"
-
-        rows = []
-
-        if rel:
-            rows.append(f'''
-<tr>
-<td>📁</td>
-<td><a href="{html.escape(parent_href)}">.. 返回上级</a></td>
-<td></td>
-<td></td>
-</tr>
-''')
-
-        try:
-            names = sorted(os.listdir(full), key=lambda x: (not os.path.isdir(os.path.join(full, x)), x.lower()))
-        except Exception:
-            names = []
-
-        for name in names:
-            path = os.path.join(full, name)
-            href = "/" + urllib.parse.quote((rel + "/" + name).strip("/"))
-            esc = html.escape(name)
-
-            rename_form = f'''
-<form method="post" class="inline-form">
-<input type="hidden" name="action" value="rename">
-<input type="hidden" name="target" value="{esc}">
-<input class="rename-input" name="newname" placeholder="新名称">
-<button>改名</button>
-</form>
-'''
-
-            delete_form = f'''
-<form method="post" class="inline-form" onsubmit="return confirm('确定删除此条目？')">
-<input type="hidden" name="action" value="delete">
-<input type="hidden" name="target" value="{esc}">
-<button class="danger">删除</button>
-</form>
-'''
-
-            if os.path.isdir(path):
-                rows.append(f'''
-<tr>
-<td>📁</td>
-<td><a href="{href}">{esc}/</a></td>
-<td>-</td>
-<td>{rename_form}{delete_form}</td>
-</tr>
-''')
-            else:
-                size = human_size(os.path.getsize(path))
-                rows.append(f'''
-<tr>
-<td>📄</td>
-<td><a href="{href}">{esc}</a></td>
-<td>{size}</td>
-<td>
-<a class="btn" href="{href}">下载</a>
-{rename_form}
-{delete_form}
-</td>
-</tr>
-''')
-
-        body = f'''<!doctype html>
-<html>
-<head>
-<meta charset="utf-8">
-<title>SimpleCloud</title>
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<style>
-body {{
-  font-family: Arial, "Microsoft YaHei", sans-serif;
-  margin: 0;
-  background: #f5f6f8;
-  color: #222;
-}}
-.header {{
-  background: #202124;
-  color: white;
-  padding: 16px 24px;
-}}
-.container {{
-  max-width: 1200px;
-  margin: 24px auto;
-  padding: 0 16px;
-}}
-.card {{
-  background: white;
-  border-radius: 14px;
-  padding: 20px;
-  box-shadow: 0 4px 18px rgba(0,0,0,.08);
-  margin-bottom: 18px;
-}}
-.path {{
-  color: #555;
-  word-break: break-all;
-}}
-.grid {{
-  display: grid;
-  gap: 12px;
-  grid-template-columns: 1fr;
-}}
-input[type=file], input[type=text], .rename-input {{
-  padding: 8px;
-  border: 1px solid #ddd;
-  border-radius: 8px;
-}}
-.rename-input {{
-  width: 150px;
-}}
-button, .btn {{
-  background: #1677ff;
-  color: white;
-  border: none;
-  padding: 8px 12px;
-  border-radius: 8px;
-  cursor: pointer;
-  text-decoration: none;
-  display: inline-block;
-  margin: 2px;
-}}
-button:hover, .btn:hover {{
-  opacity: .9;
-}}
-.danger {{
-  background: #d93025;
-}}
-table {{
-  width: 100%;
-  border-collapse: collapse;
-  margin-top: 12px;
-}}
-td, th {{
-  border-bottom: 1px solid #eee;
-  padding: 10px;
-  text-align: left;
-  vertical-align: middle;
-}}
-.progress-wrap {{
-  display: none;
-  margin-top: 12px;
-}}
-progress {{
-  width: 100%;
-  height: 22px;
-}}
-.note {{
-  color: #666;
-  font-size: 14px;
-  line-height: 1.7;
-}}
-.quick a {{
-  margin-right: 8px;
-  margin-bottom: 8px;
-}}
-.inline-form {{
-  display: inline-block;
-}}
-</style>
-</head>
-<body>
-<div class="header">
-  <h2>SimpleCloud 私有网盘</h2>
-</div>
-
-<div class="container">
-
-<div class="card">
-  <p class="path">当前位置：<b>{html.escape(current)}</b></p>
-  <div class="quick">
-    <a class="btn" href="/media">media 视频目录</a>
-    <a class="btn" href="/files">files 普通文件</a>
-    <a class="btn" href="/photos">photos 照片</a>
-    <a class="btn" href="/backup">backup 备份</a>
-  </div>
-</div>
-
-<div class="card">
-  <h3>上传文件到当前目录</h3>
-  <div class="grid">
-    <input id="fileInput" type="file" multiple>
-    <button onclick="uploadFiles()">开始上传</button>
-  </div>
-  <div class="progress-wrap" id="progressWrap">
-    <p id="uploadText">准备上传...</p>
-    <progress id="progressBar" value="0" max="100"></progress>
-  </div>
-  <p class="note">
-    大视频建议用 PowerShell sftp 上传；网页上传适合小文件。视频请放到 <b>/media</b>。
-    改名时请填写完整文件名，包括后缀，例如：<b>电影.mp4</b>。
-  </p>
-</div>
-
-<div class="card">
-  <h3>新建文件夹</h3>
-  <form method="post">
-    <input type="hidden" name="action" value="mkdir">
-    <input type="text" name="dirname" placeholder="文件夹名称">
-    <button type="submit">新建</button>
-  </form>
-</div>
-
-<div class="card">
-  <h3>文件列表</h3>
-  <table>
-    <tr>
-      <th></th>
-      <th>名称</th>
-      <th>大小</th>
-      <th>操作</th>
-    </tr>
-    {''.join(rows)}
-  </table>
-</div>
-
-</div>
-
-<script>
-function uploadFiles() {{
-  const input = document.getElementById('fileInput');
-  const files = input.files;
-  if (!files.length) {{
-    alert('请选择文件');
-    return;
-  }}
-
-  const wrap = document.getElementById('progressWrap');
-  const bar = document.getElementById('progressBar');
-  const text = document.getElementById('uploadText');
-
-  wrap.style.display = 'block';
-
-  let index = 0;
-
-  function uploadOne() {{
-    if (index >= files.length) {{
-      text.innerText = '全部上传完成，页面即将刷新...';
-      setTimeout(() => location.reload(), 1000);
-      return;
-    }}
-
-    const file = files[index];
-    const form = new FormData();
-    form.append('file', file);
-
-    const xhr = new XMLHttpRequest();
-    xhr.open('POST', window.location.pathname, true);
-
-    xhr.upload.onprogress = function(e) {{
-      if (e.lengthComputable) {{
-        const percent = Math.round((e.loaded / e.total) * 100);
-        bar.value = percent;
-        text.innerText = '正在上传 ' + (index + 1) + '/' + files.length + '：' + file.name + '，' + percent + '%';
-      }}
-    }};
-
-    xhr.onload = function() {{
-      if (xhr.status >= 200 && xhr.status < 400) {{
-        index++;
-        bar.value = 0;
-        uploadOne();
-      }} else {{
-        alert('上传失败：' + file.name + '，HTTP ' + xhr.status);
-      }}
-    }};
-
-    xhr.onerror = function() {{
-      alert('上传失败：' + file.name);
-    }};
-
-    xhr.send(form);
-  }}
-
-  uploadOne();
-}}
-</script>
-</body>
-</html>
-'''
-        data = body.encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+    def reply(self, status, payload):
+        data = PAGE if payload is PAGE else json.dumps(payload).encode()
+        self.send_response(status)
+        if status == 401:
+            self.send_header("WWW-Authenticate", 'Basic realm="SimpleCloud"')
+        if self.close_connection:
+            self.send_header("Connection", "close")
+        mime = "text/html" if payload is PAGE else "application/json"
+        self.send_header("Content-Type", mime + "; charset=utf-8")
         self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
         self.end_headers()
         self.wfile.write(data)
 
-    def do_POST(self):
+    def serve(self, post=False):
+        if post:
+            # A rejected upload may still have unread bytes.
+            self.close_connection = True
         if not self.auth_ok():
-            return self.require_auth()
-
+            return self.reply(401, {"error": "请登录"})
         try:
-            parsed = urllib.parse.urlparse(self.path)
-            full, rel = safe_path(parsed.path)
-        except Exception:
-            self.send_error(403)
-            return
+            parsed = urllib.parse.urlsplit(self.path)
+            current = relative(urllib.parse.unquote(parsed.path.strip("/"), errors="strict"))
+            query = dict(urllib.parse.parse_qsl(parsed.query, keep_blank_values=True, errors="strict"))
+            if not post:
+                return self.read_path(current, query)
+            if self.headers.get("X-SimpleCloud") != "1":
+                return self.reply(403, {"error": "请刷新网盘页面再操作"})
+            length = int(self.headers.get("Content-Length", "-1"))
+            if length < 0:
+                raise ValueError("缺少请求长度")
+            if "upload" in query:
+                upload(current, name(query["upload"]), self.rfile, length)
+                result = {"ok": True}
+            else:
+                if length > 4 * 1024 * 1024:
+                    raise ValueError("请求过大，请分批操作")
+                body = json.loads(self.rfile.read(length))
+                with LOCK:
+                    result = operate(current, body)
+            return self.reply(200, result)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+        except (ValueError, OSError) as exc:
+            status = 404 if isinstance(exc, FileNotFoundError) else 409 if isinstance(exc, FileExistsError) else 400
+            self.reply(status, {"error": failure(exc)})
 
-        if not os.path.isdir(full):
-            self.send_error(404)
-            return
+    def read_path(self, path, query):
+        if query.get("api") in ("list", "folders"):
+            folders = query["api"] == "folders"
+            search = "" if folders else query.get("q", "").strip().casefold()
+            return self.reply(200, listing(path, search, folders))
+        if not path:
+            return self.reply(200, PAGE)
+        parent, leaf = os.path.split(path)
+        with directory(parent) as fd:
+            handle = os.open(leaf, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
+        try:
+            info = os.fstat(handle)
+            if stat.S_ISDIR(info.st_mode):
+                return self.reply(200, PAGE)
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("无法下载此项目")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            self.send_header("Content-Length", str(info.st_size))
+            self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + urllib.parse.quote(leaf))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            with os.fdopen(handle, "rb", closefd=False) as source:
+                shutil.copyfileobj(source, self.wfile)
+        finally:
+            os.close(handle)
 
-        ctype = self.headers.get("Content-Type", "")
+    def do_GET(self):
+        self.serve()
 
-        if ctype.startswith("multipart/form-data"):
-            form = cgi.FieldStorage(
-                fp=self.rfile,
-                headers=self.headers,
-                environ={
-                    "REQUEST_METHOD": "POST",
-                    "CONTENT_TYPE": ctype,
-                }
-            )
+    def do_POST(self):
+        self.serve(post=True)
 
-            files = []
-            if "file" in form:
-                item = form["file"]
-                files = item if isinstance(item, list) else [item]
-
-            for item in files:
-                if not getattr(item, "filename", ""):
-                    continue
-                filename = safe_name(item.filename)
-                if not filename:
-                    continue
-                dest = os.path.join(full, filename)
-                if os.path.islink(dest):
-                    self.send_error(403)
-                    return
-                flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW
-                with os.fdopen(os.open(dest, flags, 0o664), "wb") as out:
-                    shutil.copyfileobj(item.file, out)
-                os.chmod(dest, 0o664)
-
-        else:
-            length = int(self.headers.get("Content-Length", "0"))
-            data = self.rfile.read(length).decode("utf-8", errors="ignore")
-            params = urllib.parse.parse_qs(data)
-            action = params.get("action", [""])[0]
-
-            if action == "delete":
-                target = params.get("target", [""])[0]
-                if not target or target in (".", "..") or os.path.basename(target) != target or "\0" in target:
-                    self.send_error(400, explain="删除失败，文件名无效。")
-                    return
-                dest = os.path.join(full, target)
-                try:
-                    if stat.S_ISDIR(os.lstat(dest).st_mode):
-                        shutil.rmtree(dest)
-                    else:
-                        os.unlink(dest)
-                except FileNotFoundError:
-                    if os.path.lexists(dest):
-                        self.send_error(409, explain="删除过程中目录内容发生变化，请刷新后确认剩余文件。")
-                        return
-                except OSError as exc:
-                    self.log_error("Cannot delete %r: %s", dest, exc)
-                    if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS):
-                        self.send_error(403, explain="删除未完成，请刷新后确认剩余文件，并检查网盘写权限或磁盘是否为只读。")
-                    elif exc.errno in (errno.EBUSY, errno.ENOTEMPTY):
-                        self.send_error(409, explain="删除未完成，文件或目录正被使用，或目录内容发生变化。请刷新后确认剩余文件。")
-                    else:
-                        self.send_error(500, explain="删除未完成，请刷新后确认剩余文件，并查看网盘服务日志。")
-                    return
-
-            elif action == "mkdir":
-                dirname = safe_name(params.get("dirname", [""])[0])
-                if dirname:
-                    directory = os.path.join(full, dirname)
-                    if os.path.islink(directory):
-                        self.send_error(403)
-                        return
-                    os.makedirs(directory, mode=0o775, exist_ok=True)
-
-            elif action == "rename":
-                target = safe_name(params.get("target", [""])[0])
-                newname = safe_name(params.get("newname", [""])[0])
-
-                if target and newname:
-                    src = os.path.join(full, target)
-                    dst = os.path.join(full, newname)
-
-                    if not os.path.exists(src):
-                        self.send_error(404, "原文件不存在")
-                        return
-
-                    if os.path.lexists(dst):
-                        self.send_error(409, "新名称已存在")
-                        return
-
-                    os.rename(src, dst)
-
-        self.send_response(303)
-        self.send_header("Location", self.path)
-        self.send_header("Content-Length", "0")
-        self.end_headers()
 
 if __name__ == "__main__":
-    os.makedirs(ROOT, exist_ok=True)
     bind = os.environ.get("CLOUD_BIND", "127.0.0.1")
-    server = ThreadingHTTPServer((bind, 8080), Handler)
     print(f"SimpleCloud listening on {bind}:8080", flush=True)
-    server.serve_forever()
+    ThreadingHTTPServer((bind, 8080), Handler).serve_forever()
 CLOUD_SUITE_PAYLOAD_1
+    cat > "$scratch/cloud.html" <<'SIMPLECLOUD_HTML'
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>我的网盘 · SimpleCloud</title>
+<style>
+:root{--blue:#295be5;--ink:#16233d;--gray:#60708b;--line:#e3e8f1;--tint:#edf3ff;--red:#c63241}
+*{box-sizing:border-box}
+body{margin:0;background:#f6f8fc;color:var(--ink);font:14px/1.55 system-ui,"Microsoft YaHei",sans-serif}
+button,input,select{font:inherit;color:inherit}
+button,select,.button,input[type=search],input[type=text]{border-radius:9px;padding:0 14px;border:1px solid #d8dfec;background:white;min-height:40px}
+button,select,.button,a,label,input[type=checkbox]{cursor:pointer}
+a{text-decoration:none;color:inherit}
+button,.button,.flex,label{display:inline-flex;align-items:center;gap:7px;justify-content:center}
+button,.button{white-space:nowrap;font-weight:500}
+button:hover,.button:hover{background:#f3f6fc}
+button:disabled{opacity:.48;cursor:default}
+:focus-visible{outline:3px solid #87acff;outline-offset:1px}
+[hidden]{display:none!important}
+input[type=checkbox]{width:17px;height:17px;accent-color:var(--blue);margin:0;flex:none}
+svg{width:18px;height:18px;flex:none;vertical-align:middle;stroke-linecap:round;stroke-linejoin:round}
+.primary,.primary:hover{background:var(--blue);border-color:var(--blue);color:white}
+.primary:hover{filter:brightness(.94)}
+.danger{color:var(--red)}
+.destructive,.destructive:hover{background:var(--red);border-color:var(--red);color:white}
+.plain,.icon{background:transparent;border-color:transparent;padding:0 6px;min-height:34px}
+.icon{width:36px;color:var(--gray)}
+.plain:hover,.icon:hover{background:#e5edfb;color:var(--blue)}
+.muted,small{color:var(--gray);font-size:13px}
+.between,.bar{display:flex;align-items:center;gap:12px}
+.between{justify-content:space-between}
+header{background:white;border-bottom:1px solid var(--line)}
+.wrap{max-width:1220px;padding:0 32px;margin:auto}
+header .wrap{min-height:78px}
+.brand{display:flex;align-items:center;gap:10px;letter-spacing:-.7px;font-size:21px;font-weight:700}
+.logo{display:grid;place-items:center;background:var(--blue);border-radius:12px;width:39px;height:39px;color:white}
+.logo svg{width:26px;height:26px}
+#disk{width:292px;font-size:13px;font-variant-numeric:tabular-nums}
+.track{margin-top:6px;height:6px;background:#e8edf6;border-radius:4px;overflow:hidden}
+#fill{background:var(--blue);height:100%;border-radius:4px}
+main.wrap{display:grid;grid-template-columns:185px minmax(0,1fr);gap:32px;margin:34px auto 70px}
+nav{align-self:start;position:sticky;top:26px}
+nav a{display:flex;gap:13px;align-items:center;border-radius:9px;color:#445574;padding:12px 16px;font-size:15px;margin-bottom:5px}
+nav a:hover{background:#e9eff9}
+nav a.active{color:var(--blue);background:#e3ecff;font-weight:600}
+nav svg{width:20px;height:20px}
+nav h2{padding:0 16px;font-size:12px;color:var(--gray);font-weight:500;margin:28px 0 12px}
+section{min-width:0}
+h1{font-size:24px;line-height:1.45;margin:0;overflow-wrap:anywhere;letter-spacing:-.4px}
+#count{font-weight:400;margin-left:12px;font-size:14px;color:var(--gray);white-space:nowrap}
+#crumbs{display:flex;gap:6px;align-items:center;flex-wrap:wrap;color:var(--gray);margin:0 0 10px;overflow-wrap:anywhere}
+#crumbs a:hover,.name:hover,.link{color:var(--blue)}
+#crumbs svg{width:14px}
+#filters{margin:20px 0 14px;gap:10px}
+.search{position:relative;display:flex;flex:1;max-width:430px;align-items:center}
+.search svg{position:absolute;left:12px;color:var(--gray)}
+#search{width:100%;padding-left:38px}
+#filters label{color:var(--gray);margin:0 auto 0 4px;white-space:nowrap}
+#sort{font-size:13px;padding:0 8px}
+#panel{background:white;border:1px solid var(--line);border-radius:14px;box-shadow:0 3px 8px #24467804}
+#tools{position:sticky;top:0;z-index:2;background:white;min-height:56px;border-bottom:1px solid var(--line);border-radius:14px 14px 0 0;padding:7px 19px;flex-wrap:wrap;gap:6px}
+#tools.selected,.selected{background:#f1f6ff}
+#tools label{gap:10px}
+#tools button{min-height:34px}
+#selection{color:var(--blue);font-weight:500;font-size:13px}
+#batch{margin-left:auto;gap:6px}
+#batch .danger{border-color:#f1cbd0}
+.row{display:grid;grid-template-columns:25px minmax(0,1fr) 110px 156px 96px;align-items:center;gap:8px;min-height:68px;padding:8px 19px;border-bottom:1px solid #edf0f6}
+.row:last-child{border:0;border-radius:0 0 14px 14px}
+.row:not(.head):hover{background:#f6f9ff}
+.row.head{background:#f9fafd;font-size:13px;min-height:42px;color:var(--gray);padding-block:4px}
+.row.head button{justify-self:start;padding:0;border:none;background:transparent;min-height:30px}
+.row.head button.current{color:var(--blue)}
+.row.head span{text-align:right;padding-right:12px}
+.info{display:flex;gap:12px;align-items:center;min-width:0}
+.info>div{min-width:0}
+.info small{display:block;overflow-wrap:anywhere;font-size:12px}
+.name{display:block;width:fit-content;max-width:100%;overflow-wrap:anywhere;font-weight:500;font-size:15px;white-space:pre-wrap}
+.info a.muted{display:block;width:fit-content;max-width:100%;overflow-wrap:anywhere;font-size:12px}
+.type{width:34px;height:38px;display:grid;place-items:center;flex:none;background:#edf2fc;color:#4c74dd;border-radius:9px}
+.type svg{width:21px;height:21px}
+.folder{background:transparent;color:#f3ad31}
+.folder svg{width:33px;height:30px}
+.video{color:#7755d7;background:#f1ecff}
+.picture{color:#078170;background:#dcf6f0}
+.actions{justify-content:flex-end;gap:2px}
+#empty{padding:64px 18px;text-align:center;color:var(--gray)}
+#empty svg{display:block;width:40px;height:40px;margin:0 auto 12px;color:#94a8cc}
+#more{width:100%;border:0;color:var(--blue)}
+#notice,#uploadBox,#warning{border-radius:10px;padding:12px 16px;margin:12px 0;overflow-wrap:anywhere}
+#notice,#uploadBox{background:#e4f6ef;color:#106245}
+#notice.error,#warning{background:#fff1e7;color:#964713}
+#notice ul{max-height:170px;overflow:auto;padding-left:20px}
+progress{width:100%;accent-color:var(--blue)}
+dialog{width:min(440px,92vw);border:none;border-radius:18px;padding:24px;color:inherit;box-shadow:0 24px 90px #12264840;max-height:90dvh}
+dialog::backdrop{background:#17284160}
+dialog h2{font-size:19px;margin:0 0 12px;overflow-wrap:anywhere}
+dialog p{margin:8px 0 14px;overflow-wrap:anywhere}
+dialog footer{justify-content:flex-end;margin-top:22px}
+dialog input[type=text]{width:100%}
+dialog label{justify-content:flex-start}
+#dialogError{margin-top:10px;overflow-wrap:anywhere}
+#picker{max-height:40vh;overflow:auto;border:1px solid var(--line);border-radius:10px;margin-top:12px}
+#picker button,#menu button,#menu a{width:100%;justify-content:flex-start;gap:12px;border:0;height:auto;min-height:44px;white-space:normal;text-align:left;overflow-wrap:anywhere}
+#picker button{border-radius:0;padding:7px 12px}
+#picker .folder{height:28px}
+#picker .folder svg{width:25px}
+#picker p{padding:4px 12px}
+#dest{overflow-wrap:anywhere}
+#menu{display:grid;gap:4px}
+#menu button{padding:0 14px}
+.info .mobile{display:none}
+@media(max-width:980px){
+  main.wrap{display:block;margin-top:16px}
+  nav{position:static;display:flex;gap:4px;margin-bottom:18px;flex-wrap:wrap}
+  nav a{padding:8px 11px;gap:6px;font-size:14px;margin:0}
+  nav h2{display:none}
+  .wrap{padding:0 20px}
+}
+@media(max-width:740px){
+  body{font-size:14px}
+  .wrap{padding:0 12px}
+  header .wrap{min-height:64px;gap:10px}
+  .brand{font-size:17px;gap:6px}
+  .logo{width:32px;height:32px;border-radius:10px}
+  .logo svg{width:22px}
+  #disk{max-width:48%;width:180px;font-size:12px}
+  #disk small{font-size:11px}
+  nav{justify-content:space-between;gap:2px}
+  nav a{flex-direction:column;font-size:12px;flex:1;padding:7px 2px;gap:3px;white-space:nowrap}
+  h1{font-size:19px}
+  #count{font-size:12px;margin-left:6px}
+  #heading{flex-wrap:wrap;gap:10px}
+  #heading .bar{gap:6px;margin-left:auto}
+  button,.button{padding:0 10px;gap:4px}
+  #filters{flex-wrap:wrap;margin:14px 0 10px;gap:6px}
+  .search{flex:1 0 100%;max-width:none}
+  #filters label{font-size:13px}
+  #sort{max-width:46%;font-size:13px;padding:0 4px;min-height:36px}
+  .row.head,.desktop{display:none}
+  .info .mobile{display:block}
+  .row{grid-template-columns:22px minmax(0,1fr) 37px;gap:6px;min-height:70px;padding:10px 10px 10px 13px}
+  .info{gap:9px}
+  .name{font-size:14px}
+  .info small{font-size:11px}
+  .type{width:30px;height:34px}
+  .folder svg{width:29px}
+  #tools{padding:6px 10px 6px 13px;gap:3px;font-size:13px;min-height:48px}
+  #tools .plain{padding:0 6px}
+  #selection{margin-left:auto;font-size:12px}
+  #batch{width:100%;padding:3px 0}
+  #batch button{flex:1;min-height:38px}
+  input[type=checkbox]{width:19px;height:19px}
+  .actions .icon{min-height:42px}
+  .icon{padding:0 6px}
+  dialog{padding:20px}
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="wrap between">
+    <a class="brand" href="/"><span class="logo" data-icon="cloud"></span>SimpleCloud</a>
+    <div id="disk">
+      <div class="between"><span id="used">存储空间</span><small id="percent"></small></div>
+      <div class="track"><div id="fill"></div></div>
+      <small id="free"></small>
+    </div>
+  </div>
+</header>
+<main class="wrap">
+  <nav aria-label="快捷目录">
+    <a href="/" data-icon="grid">全部文件</a>
+    <h2>快捷访问</h2>
+    <a href="/media" data-icon="video">视频</a>
+    <a href="/files" data-icon="file">文件</a>
+    <a href="/photos" data-icon="picture">照片</a>
+    <a href="/backup" data-icon="backup">备份</a>
+  </nav>
+  <section>
+    <div id="crumbs" hidden></div>
+    <div id="heading" class="between">
+      <h1><span id="title">全部文件</span><span id="count"></span></h1>
+      <div class="bar">
+        <button id="mkdir" data-icon="newFolder">新建文件夹</button>
+        <button id="upload" class="primary" data-icon="upload">上传文件</button>
+        <input type="file" multiple id="files" hidden>
+      </div>
+    </div>
+    <div id="uploadBox" hidden><span id="uploadStatus"></span><progress max="100"></progress></div>
+    <div id="filters" class="bar">
+      <div class="search" data-icon="search"><input type="search" id="search" placeholder="搜索当前目录" aria-label="搜索文件和文件夹"></div>
+      <label><input type="checkbox" id="recursive">含子目录</label>
+      <select id="sort" aria-label="排序方式">
+        <option value="name+">名称 · 升序</option><option value="name-">名称 · 降序</option>
+        <option value="size-">大小 · 从大到小</option><option value="size+">大小 · 从小到大</option>
+        <option value="modified-">修改时间 · 最新</option><option value="modified+">修改时间 · 最早</option>
+      </select>
+      <button id="refresh" class="icon" data-icon="refresh" aria-label="刷新列表" title="刷新列表"></button>
+    </div>
+    <div id="notice" role="status" hidden></div>
+    <div id="warning" hidden></div>
+    <div id="panel">
+      <div class="bar" id="tools">
+        <label><input type="checkbox" id="all">全选</label>
+        <button class="plain link" id="invert">反选</button>
+        <span id="selection" aria-live="polite"></span>
+        <div id="batch" class="bar" hidden>
+          <button id="cancelSelection" class="plain">取消选择</button>
+          <button id="move" data-icon="move">移动</button>
+          <button id="delete" data-icon="trash" class="danger">删除</button>
+        </div>
+      </div>
+      <div class="row head">
+        <i></i><button data-sort="name">名称</button><button data-sort="size">大小</button>
+        <button data-sort="modified">修改时间</button><span>操作</span>
+      </div>
+      <div id="list"></div>
+      <div id="empty" role="status">加载中…</div>
+      <button id="more" hidden>显示更多</button>
+    </div>
+  </section>
+</main>
+<dialog id="dialog" aria-labelledby="dialogTitle">
+  <form id="operation">
+    <div class="between"><h2 id="dialogTitle"></h2><button type="button" class="icon" id="close" data-icon="close" aria-label="关闭"></button></div>
+    <div id="content"></div>
+    <div id="dialogError" class="danger" role="alert"></div>
+    <footer class="bar">
+      <button id="cancel" type="button">取消</button>
+      <button id="confirm" class="primary">确定</button>
+    </footer>
+  </form>
+</dialog>
+<script>
+'use strict';
+const $ = selector => document.querySelector(selector);
+const icons = {
+  cloud:'M6 18a4.6 4.6 0 0 1-.6-9.2A7 7 0 0 1 19 10a4 4 0 0 1 0 8H6Z M8 14l3-3 2 2 3-3',
+  grid:'M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z',
+  file:'M5 3h9l5 5v13H5z M13 3v6h6 M9 13h6 M9 17h4',
+  video:'M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2Z M10 9l5 3-5 3Z',
+  picture:'M3 4h18v16H3Z M3 17l5-5 4 4 3-3 6 6 M15 9a1 1 0 1 0 0-.01',
+  backup:'M3 4h18v5H3z M5 9v11h14V9 M10 13h4',
+  newFolder:'M2 6q0-2 2-2h5l2 3h9q2 0 2 2v9q0 2-2 2H4q-2 0-2-2Z M9 13h6 M12 10v6',
+  upload:'M12 16V3 M7 8l5-5 5 5 M4 15v5h16v-5',
+  download:'M12 3v12 M7 10l5 5 5-5 M4 16v4h16v-4',
+  search:'M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0 M15 15l6 6',
+  refresh:'M20 5v6h-6 M20 11a8 8 0 1 0-2 7',
+  move:'M2 6q0-2 2-2h5l2 3h9q2 0 2 2v9q0 2-2 2H4q-2 0-2-2Z M8 13h8 M13 10l3 3-3 3',
+  trash:'M3 6h18 M6 6l1 15h10l1-15 M9 6V3h6v3 M10 10v7 M14 10v7',
+  more:'M5 12h.2 M12 12h.2 M19 12h.2',
+  edit:'M4 16 17 3l4 4L8 20H4Z M14 6l4 4',
+  next:'M9 6l6 6-6 6', back:'M19 12H5 M11 6l-6 6 6 6',close:'M6 6l12 12 M18 6 6 18'
+};
+function icon(key) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg','svg');
+  svg.setAttribute('viewBox','0 0 24 24');
+  svg.setAttribute('aria-hidden','true');
+  svg.setAttribute('fill','none');
+  svg.setAttribute('stroke','currentColor');
+  svg.setAttribute('stroke-width',key === 'more' ? 3.8 : 1.8);
+  if (key === 'folder') {
+    svg.innerHTML = '<path fill="#eaa32c" stroke="none" d="M1 6Q1 4 3 4h6l2 2h10q2 0 2 2v10H1Z"/><rect x="1" y="8" width="22" height="12" rx="2" fill="#ffca55" stroke="none"/>';
+  } else svg.innerHTML = '<path d="' + icons[key] + '"/>';
+  return svg;
+}
+document.querySelectorAll('[data-icon]').forEach(el => el.prepend(icon(el.dataset.icon)));
+function element(tag, text = '', style = '') {
+  const node = document.createElement(tag);
+  node.textContent = text;
+  node.className = style;
+  return node;
+}
+function button(text, key, click, style = '') {
+  const node = element('button', text, style);
+  node.type = 'button';
+  node.onclick = click;
+  if (key) node.prepend(icon(key));
+  return node;
+}
+function link(path, text, style = '') {
+  const node = element('a', text, style);
+  node.href = url(path);
+  return node;
+}
+const url = path => '/' + path.split('/').map(encodeURIComponent).join('/');
+const base = path => path.split('/').pop();
+const parent = path => path.split('/').slice(0,-1).join('/');
+const current = decodeURIComponent(location.pathname).replace(/^\/+|\/+$/g,'');
+const titles = {media:'视频', files:'文件', photos:'照片', backup:'备份'};
+function bytes(n) {
+  const i = Math.max(0, Math.min(5, Math.floor(Math.log(n || 1) / Math.log(1024))));
+  return +(n / 1024 ** i).toFixed(i ? 2 : 0) + ' ' + ['B','KB','MB','GB','TB','PB'][i];
+}
+function init() {
+  document.querySelectorAll('nav a').forEach(a => {
+    if (a.pathname === url(current.split('/')[0])) a.classList.add('active');
+  });
+  if (current) {
+    const crumbs = $('#crumbs');
+    crumbs.hidden = false;
+    crumbs.append(link('', '全部文件'), icon('next'));
+    const parts = current.split('/');
+    parts.slice(0,-1).forEach((part,i) => crumbs.append(link(parts.slice(0,i+1).join('/'),part), icon('next')));
+    $('#title').textContent = Object.hasOwn(titles,current) ? titles[current] + ' · ' + current : base(current);
+    document.title = base(current) + ' · SimpleCloud';
+  }
+  try { $('#sort').value = localStorage.getItem('cloud-sort') || 'name+'; } catch {}
+  if (!$('#sort').value) $('#sort').value = 'name+';
+}
+async function request(path, body) {
+  const options = body ? {method:'POST', headers:{'X-SimpleCloud':'1','Content-Type':'application/json'}, body:JSON.stringify(body)} : {};
+  const response = await fetch(path, options);
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok || result.error) throw new Error(result.error || '请求失败，请刷新重试 (HTTP ' + response.status + ')');
+  return result;
+}
+function notice(message, errors = []) {
+  const area = $('#notice');
+  area.hidden = false;
+  area.classList.toggle('error', errors.length > 0);
+  const title = element('div','','between');
+  const close = button('', 'close', () => area.hidden = true, 'icon');
+  close.setAttribute('aria-label','关闭提示');
+  title.append(element('span',message), close);
+  area.replaceChildren(title);
+  if (errors.length) {
+    const list = element('ul');
+    errors.forEach(error => list.append(element('li',error)));
+    area.append(list);
+  }
+  area.scrollIntoView({block:'nearest'});
+}
+
+let items = [], visible = [], selectable = [], pageSize = 100, limit = 1000, serial = 0, timer;
+const selected = new Set();
+const collator = new Intl.Collator('zh-CN', {numeric:true, sensitivity:'base'});
+function updateTools() {
+  const count = selected.size;
+  $('#tools').classList.toggle('selected', !!count);
+  $('#batch').hidden = !count;
+  $('#all').disabled = $('#invert').disabled = !selectable.length;
+  $('#all').checked = !!count && count === selectable.length;
+  $('#all').indeterminate = !!count && count !== selectable.length;
+  const chosen = selectable.filter(i => selected.has(i.path));
+  const size = chosen.reduce((sum,i) => sum + i.size,0);
+  $('#selection').textContent = count ? '已选 ' + count + ' 项' + (chosen.some(i => i.folder) ? '' : ' · ' + bytes(size)) : '';
+  document.querySelectorAll('#list input').forEach(input => {
+    input.checked = selected.has(input.value);
+    input.closest('.row').classList.toggle('selected', input.checked);
+  });
+}
+function excludeAncestors(path) {
+  for (let dir = parent(path); dir; dir = parent(dir)) selected.delete(dir);
+}
+function toggle(item) {
+  const add = !selected.has(item.path);
+  if (!add) excludeAncestors(item.path);
+  for (const entry of selectable) {
+    if (entry === item || (item.folder && entry.path.startsWith(item.path + '/'))) {
+      if (add) selected.add(entry.path);
+      else selected.delete(entry.path);
+    }
+  }
+}
+$('#all').onchange = () => {
+  selected.clear();
+  if ($('#all').checked) selectable.forEach(i => selected.add(i.path));
+  updateTools();
+};
+$('#invert').onclick = () => {
+  const previous = new Set(selected);
+  selected.clear();
+  selectable.forEach(i => { if (!previous.has(i.path)) selected.add(i.path); });
+  previous.forEach(excludeAncestors);
+  updateTools();
+};
+$('#cancelSelection').onclick = () => { selected.clear(); updateTools(); };
+function fileType(item) {
+  if (item.folder) return 'folder';
+  if (/\.(mp4|avi|mkv|mov|webm|flv|ts|m4v)$/i.test(item.path)) return 'video';
+  if (/\.(jpe?g|png|webp|gif|heic)$/i.test(item.path)) return 'picture';
+  return 'file';
+}
+function download(item, compact) {
+  const node = link(item.path,compact ? '' : '下载',compact ? 'icon desktop' : 'button');
+  node.download = base(item.path);
+  node.title = '下载';
+  node.setAttribute('aria-label','下载 ' + node.download);
+  node.prepend(icon('download'));
+  return node;
+}
+function row(item) {
+  const name = base(item.path), type = fileType(item);
+  const line = element('div','','row');
+  const check = element('input');
+  check.type = 'checkbox';
+  check.value = item.path;
+  check.disabled = item.locked;
+  check.setAttribute('aria-label','选择 ' + item.path);
+  check.onchange = () => { toggle(item); updateTools(); };
+  const info = element('div','','info');
+  const badge = element('span','','type ' + type);
+  badge.append(icon(type));
+  const detail = element('div');
+  const size = item.folder ? '—' : bytes(item.size);
+  const date = new Date(item.modified*1000);
+  const time = date.toLocaleDateString('sv-SE') + ' ' + date.toTimeString().slice(0,5);
+  const partial = item.path.toLowerCase().endsWith('.part');
+  detail.append(partial ? element('span',name,'name') : link(item.path,name,'name'));
+  if (parent(item.path) !== current) detail.append(link(parent(item.path),'/' + parent(item.path),'muted link'));
+  if (item.locked) detail.append(element('small', partial ? '未完成上传' : '基础目录'));
+  detail.append(element('small',(item.folder ? '' : size + ' · ') + time,'mobile'));
+  info.append(badge, detail);
+  const actions = element('div','','bar actions');
+  if (!item.folder && !item.locked) actions.append(download(item,true));
+  if (!item.locked) {
+    const menu = button('', 'more', () => showMenu(item), 'icon');
+    menu.title = '更多操作';
+    menu.setAttribute('aria-label', '更多操作 ' + name);
+    actions.append(menu);
+  }
+  line.append(check,info,element('span',size,'desktop muted'),element('span',time,'desktop muted'),actions);
+  return line;
+}
+function render() {
+  const sort = $('#sort').value;
+  const key = sort.slice(0,-1), direction = sort.endsWith('+') ? 1 : -1;
+  const q = $('#search').value.trim().toLocaleLowerCase();
+  visible = items.filter(i => $('#recursive').checked || base(i.path).toLocaleLowerCase().includes(q));
+  visible.sort((a,b) => {
+    const byName = collator.compare(base(a.path),base(b.path));
+    const delta = key === 'name' ? byName : a[key] - b[key];
+    return Number(b.folder) - Number(a.folder) || direction * delta || byName;
+  });
+  document.querySelectorAll('[data-sort]').forEach(btn => {
+    const active = btn.dataset.sort === key;
+    btn.textContent = {name:'名称',size:'大小',modified:'修改时间'}[btn.dataset.sort] + (active ? direction === 1 ? ' ↑' : ' ↓' : '');
+    btn.classList.toggle('current',active);
+  });
+  selectable = visible.filter(i => !i.locked);
+  $('#count').textContent = visible.length + ' 项';
+  $('#list').replaceChildren(...visible.slice(0,pageSize).map(row));
+  $('#more').hidden = visible.length <= pageSize;
+  $('#more').textContent = '显示更多（还有 ' + (visible.length - pageSize) + ' 项）';
+  $('#empty').hidden = !!visible.length;
+  $('#empty').replaceChildren(icon(q ? 'search' : 'folder'),q ? '未找到匹配的项目' : '此目录为空，可以上传文件或新建文件夹');
+  updateTools();
+}
+$('#more').onclick = () => { pageSize += 100; render(); };
+$('#sort').onchange = () => {
+  try { localStorage.setItem('cloud-sort',$('#sort').value); } catch {}
+  render();
+};
+document.querySelectorAll('[data-sort]').forEach(btn => btn.onclick = () => {
+  const key = btn.dataset.sort, sort = $('#sort');
+  const descending = sort.value.startsWith(key) ? sort.value.endsWith('+') : key !== 'name';
+  sort.value = key + (descending ? '-' : '+');
+  sort.onchange();
+});
+function clearList() {
+  clearTimeout(timer);
+  serial++;
+  selected.clear();
+  items = [];
+  pageSize = 100;
+  render();
+  $('#warning').hidden = true;
+  $('#empty').textContent = '加载中…';
+}
+async function refresh() {
+  clearList();
+  const id = serial;
+  const q = $('#recursive').checked ? $('#search').value.trim() : '';
+  try {
+    const data = await request(url(current) + '?api=list&q=' + encodeURIComponent(q));
+    if (id !== serial) return;
+    const pct = Math.round(data.used / data.total * 100);
+    $('#used').textContent = '已用 ' + bytes(data.used);
+    $('#percent').textContent = pct + '%';
+    $('#fill').style.width = pct + '%';
+    $('#fill').style.background = pct >= 90 ? 'var(--red)' : '';
+    $('#free').textContent = '可用 ' + bytes(data.free) + ' / ' + bytes(data.total);
+    let warning = data.truncated ? '仅显示前 ' + data.limit + ' 条，请细化关键词。' : '';
+    if (data.skipped) warning += '已跳过 ' + data.skipped + ' 个不可读取或层级过深的项目。';
+    $('#warning').textContent = warning;
+    $('#warning').hidden = !warning;
+    items = data.items;
+    limit = data.limit;
+    render();
+  } catch (error) {
+    if (id === serial) $('#empty').textContent = '读取失败，' + error.message;
+  }
+}
+$('#refresh').onclick = refresh;
+$('#recursive').onchange = () => {
+  $('#search').placeholder = $('#recursive').checked ? '搜索当前目录及子目录' : '搜索当前目录';
+  refresh();
+};
+$('#search').oninput = () => {
+  selected.clear();
+  pageSize = 100;
+  if ($('#recursive').checked) {
+    clearList();
+    timer = setTimeout(refresh,300);
+  } else render();
+};
+window.addEventListener('pageshow', e => { if (e.persisted) refresh(); });
+
+const dialog = $('#dialog'), content = $('#content'), confirmBtn = $('#confirm');
+let busy = false, modalId = 0;
+function openDialog(title, submitText, submit) {
+  modalId++;
+  $('#dialogTitle').textContent = title;
+  content.replaceChildren();
+  $('#dialogError').textContent = '';
+  $('footer').hidden = !submit;
+  confirmBtn.textContent = submitText || '';
+  confirmBtn.className = 'primary';
+  confirmBtn.disabled = false;
+  $('#operation').onsubmit = async event => {
+    event.preventDefault();
+    if (busy || !submit || confirmBtn.disabled) return;
+    busy = confirmBtn.disabled = true;
+    $('#dialogError').textContent = '';
+    try {
+      await submit();
+    } catch (error) {
+      $('#dialogError').textContent = error.message;
+    } finally {
+      busy = confirmBtn.disabled = false;
+    }
+  };
+  if (!dialog.open) dialog.showModal();
+}
+dialog.oncancel = event => { if (busy) event.preventDefault(); };
+$('#close').onclick = $('#cancel').onclick = () => { if (!busy) dialog.close(); };
+function showMenu(item) {
+  openDialog(base(item.path));
+  const menu = element('div');
+  menu.id = 'menu';
+  if (!item.folder) menu.append(download(item,false));
+  menu.append(button('重命名','edit',() => edit(item)), button('移动到…','move',() => chooseDestination([item])),
+              button('删除','trash',() => remove([item]),'danger'));
+  content.append(menu);
+}
+function payload(items) {
+  return items.map(({path,version}) => ({path,version}));
+}
+async function execute(body, skipped = []) {
+  const {results} = await request(url(current),body);
+  results.push(...skipped);
+  dialog.close();
+  const errors = results.filter(i => i.error).map(i => i.path + ' · ' + i.error);
+  const done = results.length - errors.length;
+  const action = {delete:'删除',move:'移动',rename:'重命名',mkdir:'新建文件夹'}[body.action];
+  await refresh();
+  notice(body.action === 'mkdir' ? '已新建文件夹 ' + body.name :
+    action + '成功 ' + done + ' 项' + (errors.length ? '，失败 ' + errors.length + ' 项，请核对剩余文件' : ''), errors);
+}
+function edit(item) {
+  const input = element('input');
+  input.type = 'text';
+  input.required = true;
+  input.placeholder = item ? '完整名称，含文件后缀' : '文件夹名称';
+  input.setAttribute('aria-label',input.placeholder);
+  input.value = item ? base(item.path) : '';
+  openDialog(item ? '重命名' : '新建文件夹',item ? '保存' : '新建', () => {
+    if (!input.value.trim()) throw new Error('名称不能为空');
+    return execute({action:item ? 'rename' : 'mkdir',name:input.value,items:item && payload([item])});
+  });
+  content.append(input);
+  input.select();
+}
+$('#mkdir').onclick = () => edit();
+function chooseDestination(items) {
+  let dest, ticket = 0;
+  openDialog('将 ' + items.length + ' 项移动到', '移动到这里', () => execute({action:'move',items:payload(items),dest}));
+  const location = element('div','','muted'), picker = element('div');
+  location.id = 'dest';
+  picker.id = 'picker';
+  content.append(location,picker,element('p','同名项目会跳过，不会覆盖。','muted'));
+  const id = modalId;
+  async function browse(path) {
+    const token = ++ticket;
+    confirmBtn.disabled = true;
+    $('#dialogError').textContent = '';
+    location.textContent = '目标目录  /' + path;
+    picker.replaceChildren();
+    if (path) picker.append(button('返回上级','back',() => browse(parent(path)),'link'));
+    try {
+      const data = await request(url(path) + '?api=folders');
+      if (token !== ticket || id !== modalId) return;
+      dest = path;
+      confirmBtn.disabled = items.every(i => parent(i.path) === dest);
+      data.items.sort((a,b) => collator.compare(a.path,b.path));
+      for (const dir of data.items) {
+        const option = button(base(dir.path),null,() => browse(dir.path));
+        const badge = element('span','','type folder');
+        badge.append(icon('folder'));
+        option.prepend(badge);
+        option.disabled = items.some(i => dir.path === i.path);
+        picker.append(option);
+      }
+      if (!data.items.length) picker.append(element('p','没有子目录','muted'));
+    } catch (error) {
+      if (token === ticket && id === modalId) $('#dialogError').textContent = error.message;
+    }
+  }
+  browse(current);
+}
+async function remove(items) {
+  const folders = items.filter(i => i.folder).length;
+  const body = payload(items);
+  const ready = [], skipped = [];
+  openDialog('永久删除 ' + items.length + ' 项？','永久删除',() => execute({action:'delete',items:ready}, skipped));
+  const id = modalId;
+  confirmBtn.className = 'destructive';
+  confirmBtn.disabled = true;
+  const summary = element('p', '正在核对文件大小…','muted');
+  content.append(element('p',items.slice(0,3).map(i => i.path).join('、') + (items.length > 3 ? ' 等' : '')),summary);
+  const consent = element('input');
+  consent.type = 'checkbox';
+  if (folders) {
+    const label = element('label');
+    label.append(consent,'我确认删除选中的文件夹及其中全部内容，包括未匹配搜索的文件');
+    content.append(label);
+  }
+  try {
+    const {results} = await request(url(current),{action:'preview',items:body});
+    if (id !== modalId) return;
+    let total = 0;
+    for (const [index,result] of results.entries()) {
+      if (result.error) skipped.push(result);
+      else {
+        ready.push({...body[index],snapshot:result.snapshot});
+        total += result.size;
+      }
+    }
+    summary.textContent = '可删除 ' + ready.length + ' 项，合计 ' + bytes(total) + '。删除后无法恢复。';
+    if (skipped.length) {
+      content.append(element('p',skipped.length + ' 项将跳过','danger'));
+      skipped.forEach(i => content.append(element('div',i.path + ' · ' + i.error,'muted')));
+      if (!ready.length) return;
+      confirmBtn.textContent = '仅删除可处理的 ' + ready.length + ' 项';
+    }
+    confirmBtn.disabled = !!folders && !consent.checked;
+    consent.onchange = () => { confirmBtn.disabled = !consent.checked; };
+  } catch (error) {
+    if (id === modalId) $('#dialogError').textContent = error.message;
+  }
+}
+function batch(run) {
+  const chosen = selectable.filter(i => selected.has(i.path));
+  if (chosen.length > limit) return notice('请分批操作',['每次最多选择 ' + limit + ' 项']);
+  const roots = chosen.filter(i => {
+    for (let path = parent(i.path); path; path = parent(path)) {
+      if (selected.has(path)) return false;
+    }
+    return true;
+  });
+  if (roots.length) run(roots);
+}
+$('#move').onclick = () => batch(chooseDestination);
+$('#delete').onclick = () => batch(remove);
+$('#upload').onclick = () => $('#files').click();
+function uploadOne(file) {
+  return new Promise((resolve,reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', url(current) + '?upload=' + encodeURIComponent(file.name));
+    xhr.setRequestHeader('X-SimpleCloud','1');
+    xhr.responseType = 'json';
+    xhr.upload.onprogress = e => {
+      if (e.lengthComputable) $('progress').value = e.loaded / e.total * 100;
+    };
+    xhr.onload = () => xhr.status === 200 && xhr.response?.ok ? resolve()
+      : reject(new Error(xhr.response?.error || '上传失败，HTTP ' + xhr.status));
+    xhr.onerror = () => reject(new Error('网络连接中断'));
+    xhr.send(file);
+  });
+}
+$('#files').onchange = async event => {
+  const files = Array.from(event.target.files);
+  if (!files.length) return;
+  const errors = [];
+  $('#upload').disabled = true;
+  $('#uploadBox').hidden = false;
+  for (const [index,file] of files.entries()) {
+    $('progress').value = 0;
+    $('#uploadStatus').textContent = '正在上传 ' + (index + 1) + '/' + files.length + ' · ' + file.name;
+    try { await uploadOne(file); } catch (error) { errors.push(file.name + ' · ' + error.message); }
+  }
+  $('#uploadBox').hidden = true;
+  $('#upload').disabled = false;
+  $('#files').value = '';
+  await refresh();
+  notice('上传成功 ' + (files.length - errors.length) + ' 项' + (errors.length ? '，失败 ' + errors.length + ' 项' : ''),errors);
+};
+init();
+refresh();
+</script>
+</body>
+</html>
+SIMPLECLOUD_HTML
     cat > "$scratch/setup-jellyfin.py" <<'CLOUD_SUITE_PAYLOAD_2'
 import json
 from pathlib import Path

@@ -1,0 +1,187 @@
+"""Linux integration tests for the exact SimpleCloud payload in the one-line installer."""
+import base64
+import http.client
+import json
+import os
+from pathlib import Path
+import runpy
+import sys
+import tempfile
+import threading
+import unittest
+from unittest.mock import patch
+from urllib.parse import quote
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "SimpleCloud runs in the Linux cloud container")
+class SimpleCloudTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        base = Path(tmp.name)
+        cls.root = base / "data"
+        cls.root.mkdir()
+        script = (Path(__file__).resolve().parents[1] / "install-services.sh").read_text(encoding="utf-8")
+        for filename, tag in (("simplecloud.py", "CLOUD_SUITE_PAYLOAD_1"), ("cloud.html", "SIMPLECLOUD_HTML")):
+            payload = script.split(f"<<'{tag}'\n", 1)[1].split(f"\n{tag}\n", 1)[0]
+            (base / filename).write_text(payload, encoding="utf-8")
+        with patch.dict(os.environ, CLOUD_USER="test", CLOUD_PASS="local", CLOUD_ROOT=str(cls.root)):
+            app = runpy.run_path(str(base / "simplecloud.py"))
+        cls.server = app["ThreadingHTTPServer"](("127.0.0.1", 0), app["Handler"])
+        cls.addClassCleanup(cls.server.server_close)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        cls.addClassCleanup(cls.server.shutdown)
+
+    def setUp(self):
+        self.folder = self.root / self._testMethodName
+        self.folder.mkdir()
+        self.url = "/" + self.folder.name
+
+    def request(self, url, body=None, status=200, auth=True, header=True, raw=False):
+        conn = http.client.HTTPConnection(*self.server.server_address, timeout=5)
+        headers = {}
+        if auth:
+            headers["Authorization"] = "Basic " + base64.b64encode(b"test:local").decode()
+        if header:
+            headers["X-SimpleCloud"] = "1"
+        if isinstance(body, dict):
+            body = json.dumps(body).encode()
+        try:
+            conn.request("GET" if body is None else "POST", url, body, headers)
+            response = conn.getresponse()
+            content = response.read()
+            self.assertEqual(response.status, status, content[:200])
+            return content if raw else json.loads(content)
+        finally:
+            conn.close()
+
+    def items(self, query=""):
+        return self.request(self.url + "?api=list" + query)["items"]
+
+    def batch(self, action, items, **options):
+        return self.request(self.url, dict(action=action, items=items, **options))["results"]
+
+    def test_page_and_auth(self):
+        self.request("/", auth=False, status=401)
+        self.request(self.url, {"action": "mkdir", "name": "new"}, header=False, status=403)
+        self.assertFalse((self.folder / "new").exists())
+        self.assertIn(b"SimpleCloud", self.request("/", raw=True))
+        data = self.request("/?api=list")
+        self.assertGreater(data["total"], 0)
+        self.assertGreaterEqual(data["free"], 0)
+
+    def test_names_upload_download_rename(self):
+        filename = '直播 & 1+2 #%".mp4'
+        encoded = quote(filename)
+        self.request(self.url + "?upload=" + encoded, b"video")
+        self.request(self.url + "?upload=" + encoded, b"duplicate", status=409)
+        self.assertEqual(self.request(self.url + "/" + encoded, raw=True), b"video")
+        self.assertEqual(len(self.items()), 1)
+        self.assertNotIn("error", self.batch("rename", self.items(), name="renamed.mp4")[0])
+        self.assertEqual((self.folder / "renamed.mp4").read_bytes(), b"video")
+        self.request(self.url, dict(action="mkdir", name="归档"))
+        self.assertTrue((self.folder / "归档").is_dir())
+
+    def test_recursive_search_and_directories(self):
+        folder = self.folder / "sub"
+        folder.mkdir()
+        (folder / "直播.MP4").write_bytes(b"content")
+        (self.folder / "other.txt").write_text("123")
+        found = self.items("&q=mp4")
+        self.assertEqual([i["path"] for i in found], [self.folder.name + "/sub/直播.MP4"])
+        self.assertEqual(found[0]["size"], 7)
+        self.assertGreater(found[0]["modified"], 0)
+        self.assertEqual(len(self.request(self.url + "?api=folders")["items"]), 1)
+        items = self.items()
+        preview = self.batch("preview", items)
+        self.assertEqual(sum(i["size"] for i in preview), 10)
+        self.assertTrue(folder.exists())
+        for item, result in zip(items, preview):
+            item["snapshot"] = result["snapshot"]
+        self.assertFalse(any("error" in i for i in self.batch("delete", items)))
+        self.assertEqual(self.items(), [])
+
+    def test_recheck_nested_contents_after_preview(self):
+        nested = self.folder / "top" / "nested"
+        nested.mkdir(parents=True)
+        items = self.items()
+        items[0]["snapshot"] = self.batch("preview", items)[0]["snapshot"]
+        (nested / "fresh").write_text("keep")
+        self.assertIn("error", self.batch("delete", items)[0])
+        self.assertTrue((nested / "fresh").exists())
+
+    def test_partial_move_no_overwrite(self):
+        target = self.folder / "target"
+        target.mkdir()
+        (target / "one").write_text("old")
+        (self.folder / "one").write_text("keep")
+        (self.folder / "two").write_text("move")
+        (self.folder / "dir").mkdir()
+        items = [i for i in self.items() if not i["path"].endswith("/target")]
+        results = self.batch("move", items, dest=self.folder.name + "/target")
+        self.assertEqual(sum("error" in i for i in results), 1)
+        self.assertEqual((self.folder / "one").read_text(), "keep")
+        self.assertEqual((target / "one").read_text(), "old")
+        self.assertEqual((target / "two").read_text(), "move")
+        self.assertTrue((target / "dir").is_dir())
+        self.assertFalse((self.folder / "dir").exists())
+        self.assertIn("error", self.batch("move", self.items("&q=target"), dest=self.folder.name + "/target/dir")[0])
+
+    def test_stale_and_missing_items_do_not_stop_batch(self):
+        changed = self.folder / "changed"
+        removed = self.folder / "removed"
+        ok = self.folder / "ok"
+        for file in (changed, removed, ok):
+            file.touch()
+        items = self.items()
+        removed.unlink()
+        changed.write_text("changed")
+        results = self.batch("delete", items)
+        self.assertEqual(sum("error" in i for i in results), 2)
+        self.assertEqual(changed.read_text(), "changed")
+        self.assertFalse(ok.exists())
+
+    def test_protected_roots_and_partial_uploads(self):
+        protected = {"media", "backup", "files", "photos"}
+        for name in protected:
+            (self.root / name).mkdir()
+        roots = [i for i in self.request("/?api=list")["items"] if i["path"] in protected]
+        self.assertEqual(len(roots), 4)
+        self.assertTrue(all(i["locked"] for i in roots))
+        for action in ("move", "delete"):
+            results = self.request("/", dict(action=action, items=roots, dest=self.folder.name))["results"]
+            self.assertTrue(all("error" in i for i in results))
+        self.assertIn("error", self.request("/", dict(action="rename", items=roots[:1], name="new"))["results"][0])
+        (self.folder / "batch").mkdir()
+        partial = self.folder / "batch" / "1.part"
+        partial.touch()
+        self.assertTrue(self.items("&q=.part")[0]["locked"])
+        self.assertIn("error", self.batch("delete", self.items("&q=.part"))[0])
+        self.assertIn("error", self.batch("delete", self.items())[0])
+        self.assertTrue(partial.exists())
+
+    def test_reject_overlapping_or_out_of_scope_selection(self):
+        (self.folder / "prefix").mkdir()
+        (self.folder / "prefix" / "prefix.txt").touch()
+        items = self.items("&q=prefix")
+        self.assertEqual(len(items), 2)
+        for bad in (items, [items[0], items[0]], [{"path": "../other"}], [{"path": "another/item"}], []):
+            self.request(self.url, dict(action="delete", items=bad), status=400)
+        self.assertTrue((self.folder / "prefix" / "prefix.txt").exists())
+
+    def test_symlinks_are_not_followed(self):
+        outside = self.root.parent / "outside"
+        outside.mkdir()
+        (outside / "keep").touch()
+        (self.folder / "link").symlink_to(outside)
+        (self.folder / "inside").touch()
+        self.assertEqual(self.items("&q=keep"), [])
+        self.request(self.url + "/link?api=list", status=400)
+        self.assertIn("error", self.batch("move", self.items(), dest=self.folder.name + "/link")[0])
+        self.assertTrue((self.folder / "inside").exists())
+        self.assertTrue((outside / "keep").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
