@@ -250,10 +250,12 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import shutil
 import stat
 import threading
+import time
 import urllib.parse
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -264,6 +266,7 @@ USER = os.environ["CLOUD_USER"]
 PASS = os.environ["CLOUD_PASS"]
 PAGE = Path(__file__).with_name("cloud.html").read_bytes()
 PROTECTED = {"media", "files", "photos", "backup"}
+RESERVED = ".simplecloud-uploads-v1"
 MAX_ITEMS = 1000
 LOCK = threading.Lock()
 
@@ -279,13 +282,13 @@ def name(value):
 def relative(path):
     if path == "":
         return ""
-    if not isinstance(path, str):
+    if not isinstance(path, str) or path.split("/", 1)[0] == RESERVED:
         raise ValueError("路径无效")
     return "/".join(name(part) for part in path.split("/"))
 
 
 def writable(path):
-    if path in PROTECTED:
+    if path in PROTECTED or path == RESERVED:
         raise ValueError("基础目录受保护")
     if path.lower().endswith(".part"):
         raise ValueError("请等待上传完成")
@@ -320,6 +323,8 @@ def listing(path, query, folders_only):
         nonlocal skipped, truncated
         with directory(current) as fd, os.scandir(fd) as entries:
             for entry in entries:
+                if not current and entry.name == RESERVED:
+                    continue
                 if len(items) >= MAX_ITEMS and query:
                     truncated = True
                     return
@@ -507,6 +512,195 @@ def upload(current, leaf, stream, length):
                 pass
 
 
+# Resumable uploads live on the same filesystem as downloads, outside Jellyfin's media tree.
+CHUNK = 16 * 1024 * 1024
+EXPIRY = 7 * 86400
+STAGING = Path(ROOT) / RESERVED
+STAGE_INIT = threading.Lock()
+TRANSFER_LOCKS = [threading.Lock() for _ in range(64)]
+READERS = threading.BoundedSemaphore(4)
+
+
+def staging():
+    # Never run expiry cleanup on an existing user directory of the same name.
+    marker = STAGING / ".managed-by-simplecloud"
+    with STAGE_INIT:
+        if not STAGING.exists():
+            STAGING.mkdir(mode=0o700)
+            marker.touch(exist_ok=False)
+        info = STAGING.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                or info.st_mode & 0o077 or not marker.is_file()):
+            raise ValueError("上传暂存目录不可用，请检查目录名称和权限")
+
+
+def transfer_lock(key):
+    if not re.fullmatch("[0-9a-f]{64}", key):
+        raise ValueError("上传编号无效")
+    return TRANSFER_LOCKS[int(key[:2], 16) % len(TRANSFER_LOCKS)]
+
+
+def clean_transfers():
+    if not STAGING.exists():
+        return
+    staging()
+    cutoff = time.time() - EXPIRY
+    for path in STAGING.iterdir():
+        if not re.fullmatch(r"[0-9a-f]{64}\.(json|part|tmp)", path.name):
+            continue
+        with transfer_lock(path.stem):
+            meta = path.with_suffix(".json")
+            try:
+                if path.lstat().st_mtime < cutoff and (not meta.exists() or meta.lstat().st_mtime < cutoff):
+                    path.unlink()
+            except FileNotFoundError:
+                pass
+
+
+def janitor():
+    while True:
+        try:
+            clean_transfers()
+        except (OSError, ValueError) as exc:
+            print(f"Upload cleanup: {exc}", flush=True)
+        time.sleep(3600)
+
+
+def save_meta(path, data):
+    tmp = path.with_suffix(".tmp")
+    tmp.unlink(missing_ok=True)
+    with tmp.open("x", encoding="utf8") as out:
+        json.dump(data, out)
+    tmp.replace(path)
+
+
+def folder_id(fd):
+    info = os.fstat(fd)
+    return [info.st_dev, info.st_ino]
+
+
+def published(fd, leaf, meta):
+    try:
+        info = os.stat(leaf, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if meta.get("receipt") == [info.st_ino, info.st_size, info.st_mtime_ns]:
+        return True
+    raise FileExistsError(errno.EEXIST, "Destination exists")
+
+
+def manifest(current, body):
+    if not isinstance(body, dict):
+        raise ValueError("上传信息无效")
+    leaf = name(body.get("name"))
+    writable(os.path.join(current, leaf))
+    size, hashes = body.get("size"), body.get("hashes")
+    if (type(size) is not int or size < 0 or not isinstance(hashes, list)
+            or len(hashes) != (size + CHUNK - 1) // CHUNK
+            or any(not isinstance(h, str) or not re.fullmatch("[0-9a-f]{64}", h) for h in hashes)):
+        raise ValueError("分片清单无效")
+    with directory(current) as fd:
+        identity = folder_id(fd)
+    return dict(directory=current, folder=identity, name=leaf, size=size, hashes=hashes)
+
+
+def append_chunk(part, meta, index, data):
+    hashes = meta["hashes"]
+    start = index * CHUNK
+    if not 0 <= index < len(hashes) or len(data) != min(CHUNK, meta["size"] - start):
+        raise ValueError("上传分片长度或编号无效")
+    if hashlib.sha256(data).hexdigest() != hashes[index]:
+        raise ValueError("分片校验失败，请重新选择原文件")
+    with part.open("r+b") as out:
+        size = out.seek(0, os.SEEK_END)
+        if start > size:
+            raise ValueError("上传进度不一致，请点击重试")
+        if size < start + len(data):
+            out.seek(start)
+            out.write(data)
+            out.flush()
+            os.fsync(out.fileno())
+    return {"offset": part.stat().st_size}
+
+
+def finish_transfer(part, record, meta):
+    # Re-read the staged bytes before publication, including chunks from earlier sessions.
+    if part.stat().st_size != meta["size"]:
+        raise ValueError("还有分片未上传，请点击重试")
+    with part.open("r+b") as source:
+        for index, expected in enumerate(meta["hashes"]):
+            if hashlib.sha256(source.read(CHUNK)).hexdigest() != expected:
+                source.truncate(index * CHUNK)
+                raise ValueError("完整性校验失败，请重试以补传受影响的分片")
+        info = os.fstat(source.fileno())
+    # Save the receipt first so a lost final HTTP response can be retried safely.
+    meta["receipt"] = [info.st_ino, info.st_size, info.st_mtime_ns]
+    save_meta(record, meta)
+    with LOCK, directory(meta["directory"]) as dst:
+        if folder_id(dst) != meta["folder"]:
+            raise ValueError("目标目录已变更")
+        src = os.open(STAGING, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            move(src, part.name, dst, meta["name"])
+        finally:
+            os.close(src)
+
+
+def transfer(current, query, stream, length):
+    action = query["transfer"]
+    if action not in ("start", "chunk", "finish", "cancel"):
+        raise ValueError("上传操作无效")
+    if length > (CHUNK if action == "chunk" else 4 * 1024 * 1024):
+        raise ValueError("分片或清单过大")
+    # Never hold a filesystem lock while waiting for the client's connection.
+    with READERS:
+        data = stream.read(length)
+        if len(data) != length:
+            raise ValueError("上传中断")
+        if action == "start":
+            initial = manifest(current, json.loads(data))
+            key = hashlib.sha256(json.dumps(initial).encode()).hexdigest()
+        else:
+            key = query.get("id", "")
+        staging()
+        with transfer_lock(key):
+            record = STAGING / (key + ".json")
+            part = STAGING / (key + ".part")
+            if action == "cancel":
+                if record.exists() and json.loads(record.read_bytes())["directory"] != current:
+                    raise ValueError("上传路径不匹配")
+                if part.exists():
+                    part.unlink()
+                    record.unlink(missing_ok=True)
+                return {"ok": True}
+            if record.exists():
+                meta = json.loads(record.read_bytes())
+            elif action == "start":
+                meta = initial
+            else:
+                raise ValueError("上传已过期，请点击重试")
+            if meta["directory"] != current:
+                raise ValueError("上传路径不匹配")
+            with directory(current) as fd:
+                if folder_id(fd) != meta["folder"]:
+                    raise ValueError("目标目录已变更")
+                if published(fd, meta["name"], meta):
+                    return dict(id=key, offset=meta["size"], complete=True)
+            if action == "start":
+                size = part.stat().st_size if part.exists() else 0
+                offset = size if size == meta["size"] else size // CHUNK * CHUNK
+                if meta["size"] - offset > shutil.disk_usage(ROOT).free:
+                    raise ValueError("磁盘可用空间不足")
+                part.touch(exist_ok=True)
+                save_meta(record, initial)
+                return dict(id=key, offset=offset)
+            record.touch()
+            if action == "chunk":
+                return append_chunk(part, meta, int(query.get("index", "-1")), data)
+            finish_transfer(part, record, meta)
+            return {"complete": True}
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -553,7 +747,10 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length", "-1"))
             if length < 0:
                 raise ValueError("缺少请求长度")
-            if "upload" in query:
+            if "transfer" in query:
+                self.connection.settimeout(180)
+                result = transfer(current, query, self.rfile, length)
+            elif "upload" in query:
                 upload(current, name(query["upload"]), self.rfile, length)
                 result = {"ok": True}
             else:
@@ -605,6 +802,7 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     bind = os.environ.get("CLOUD_BIND", "127.0.0.1")
+    threading.Thread(target=janitor, daemon=True).start()
     print(f"SimpleCloud listening on {bind}:8080", flush=True)
     ThreadingHTTPServer((bind, 8080), Handler).serve_forever()
 CLOUD_SUITE_PAYLOAD_1
@@ -699,11 +897,45 @@ h1{font-size:24px;line-height:1.45;margin:0;overflow-wrap:anywhere;letter-spacin
 #empty{padding:64px 18px;text-align:center;color:var(--gray)}
 #empty svg{display:block;width:40px;height:40px;margin:0 auto 12px;color:#94a8cc}
 #more{width:100%;border:0;color:var(--blue)}
-#notice,#uploadBox,#warning{border-radius:10px;padding:12px 16px;margin:12px 0;overflow-wrap:anywhere}
-#notice,#uploadBox{background:#e4f6ef;color:#106245}
+#notice,#warning{border-radius:10px;padding:12px 16px;margin:12px 0;overflow-wrap:anywhere}
+#notice{background:#e4f6ef;color:#106245}
 #notice.error,#warning{background:#fff1e7;color:#964713}
 #notice ul{max-height:170px;overflow:auto;padding-left:20px}
-progress{width:100%;accent-color:var(--blue)}
+#transfers{position:fixed;z-index:5;right:24px;bottom:20px;background:white;width:min(432px,96vw);max-height:78dvh;display:flex;flex-direction:column;box-shadow:0 12px 44px #1b32602b;border:1px solid #d8e1f1;border-radius:17px;overflow:hidden}
+#transfers button{font-size:13px}
+body:has(#transfers:not([hidden])) main{padding-bottom:134px}
+#transferTop{padding:10px 16px 0}
+#transferTop strong{font-size:16px}
+#transferSummary{padding:4px 16px 12px;line-height:1.8;overflow-wrap:anywhere}
+#transferSummary .muted{font-variant-numeric:tabular-nums}
+#transferProgress,.job progress{display:block;width:100%;height:6px;border:none;border-radius:8px;overflow:hidden;background:#e7edfa;accent-color:var(--blue);margin:6px 0}
+progress::-webkit-progress-bar{background:#e7edfa}
+progress::-webkit-progress-value{background:var(--blue);border-radius:8px}
+#transferActions{padding:7px 12px;gap:2px;background:#f6f8fe;border-block:1px solid var(--line)}
+#transferActions button{color:var(--blue)}
+#jobList{overflow-y:auto;overscroll-behavior:contain;min-height:0}
+.job{padding:13px 16px;border-bottom:1px solid var(--line)}
+.job .between{gap:5px}
+.job .bar{gap:0;flex:none}
+.job strong{font-size:14px;font-weight:550;overflow-wrap:anywhere}
+.job small{font-size:12px;overflow-wrap:anywhere}
+.job .status{display:block;color:var(--blue);font-size:13px;overflow-wrap:anywhere}
+.job[data-state=failed] .status{color:var(--red)}
+.job[data-state=done] .status{color:#057759}
+.job[data-state=paused] .status{color:#936010}
+#transfers.folded{max-width:340px}
+#transfers.folded #jobList,#transfers.folded #transferActions,#transfers.folded #transferTip{display:none}
+#transferTip{padding:10px 16px;color:var(--gray);font-size:12px;background:#fafbff}
+#dropZone{position:fixed;inset:12px;z-index:10;display:grid;place-content:center;background:#f5f8fff5;color:var(--blue);border:2px dashed var(--blue);border-radius:20px;pointer-events:none;font-size:19px;text-align:center;overflow-wrap:anywhere}
+#dropZone svg{width:42px;height:42px;margin:0 auto 12px}
+@media(max-width:540px){
+  #transfers{right:8px;bottom:max(8px,env(safe-area-inset-bottom));width:calc(100vw - 16px);max-height:74dvh}
+  #transferTop{padding:8px 12px 0}
+  #transferSummary{padding:0 12px 9px}
+  #transferActions{padding:4px 6px}
+  #transferActions button{padding:0 5px}
+  .job{padding:8px 12px}
+}
 dialog{width:min(440px,92vw);border:none;border-radius:18px;padding:24px;color:inherit;box-shadow:0 24px 90px #12264840;max-height:90dvh}
 dialog::backdrop{background:#17284160}
 dialog h2{font-size:19px;margin:0 0 12px;overflow-wrap:anywhere}
@@ -799,7 +1031,6 @@ dialog label{justify-content:flex-start}
         <input type="file" multiple id="files" hidden>
       </div>
     </div>
-    <div id="uploadBox" hidden><span id="uploadStatus"></span><progress max="100"></progress></div>
     <div id="filters" class="bar">
       <div class="search" data-icon="search"><input type="search" id="search" placeholder="搜索当前目录" aria-label="搜索文件和文件夹"></div>
       <label><input type="checkbox" id="recursive">含子目录</label>
@@ -833,6 +1064,25 @@ dialog label{justify-content:flex-start}
     </div>
   </section>
 </main>
+<div id="dropZone" hidden data-icon="upload">松开文件，上传到当前目录</div>
+<aside id="transfers" aria-label="上传任务" hidden>
+  <div id="transferTop" class="between">
+    <div class="bar"><strong>上传任务</strong><span id="jobCount" class="muted"></span></div>
+    <button id="fold" class="plain" aria-expanded="true">收起</button>
+  </div>
+  <div id="transferSummary">
+    <div class="between"><span id="amount"></span><strong id="ratio" class="link"></strong></div>
+    <progress id="transferProgress" value="0" max="100" aria-label="总进度"></progress>
+    <div class="between muted"><span id="rate"></span><span id="eta"></span></div>
+  </div>
+  <div id="transferActions" class="between">
+    <button id="pauseAll" class="plain">全部暂停</button>
+    <button id="resumeAll" class="plain">全部继续</button>
+    <button id="clearDone" class="plain">清除已完成</button>
+  </div>
+  <div id="jobList"></div>
+  <div id="transferTip">刷新后，在原目录重新选择相同文件即可续传。未完成的分片保留 7 天。</div>
+</aside>
 <dialog id="dialog" aria-labelledby="dialogTitle">
   <form id="operation">
     <div class="between"><h2 id="dialogTitle"></h2><button type="button" class="icon" id="close" data-icon="close" aria-label="关闭"></button></div>
@@ -899,7 +1149,8 @@ function link(path, text, style = '') {
 const url = path => '/' + path.split('/').map(encodeURIComponent).join('/');
 const base = path => path.split('/').pop();
 const parent = path => path.split('/').slice(0,-1).join('/');
-const current = decodeURIComponent(location.pathname).replace(/^\/+|\/+$/g,'');
+const here = () => decodeURIComponent(location.pathname).replace(/^\/+|\/+$/g,'');
+let current = here();
 const titles = {media:'视频', files:'文件', photos:'照片', backup:'备份'};
 function bytes(n) {
   const i = Math.max(0, Math.min(5, Math.floor(Math.log(n || 1) / Math.log(1024))));
@@ -907,8 +1158,12 @@ function bytes(n) {
 }
 function init() {
   document.querySelectorAll('nav a').forEach(a => {
-    if (a.pathname === url(current.split('/')[0])) a.classList.add('active');
+    a.classList.toggle('active',a.pathname === url(current.split('/')[0]));
   });
+  $('#title').textContent = '全部文件';
+  document.title = '我的网盘 · SimpleCloud';
+  $('#crumbs').replaceChildren();
+  $('#crumbs').hidden = true;
   if (current) {
     const crumbs = $('#crumbs');
     crumbs.hidden = false;
@@ -1020,7 +1275,9 @@ function row(item) {
   const date = new Date(item.modified*1000);
   const time = date.toLocaleDateString('sv-SE') + ' ' + date.toTimeString().slice(0,5);
   const partial = item.path.toLowerCase().endsWith('.part');
-  detail.append(partial ? element('span',name,'name') : link(item.path,name,'name'));
+  const title = partial ? element('span',name,'name') : link(item.path,name,'name');
+  if (!item.folder && !partial) title.download = name;
+  detail.append(title);
   if (parent(item.path) !== current) detail.append(link(parent(item.path),'/' + parent(item.path),'muted link'));
   if (item.locked) detail.append(element('small', partial ? '未完成上传' : '基础目录'));
   detail.append(element('small',(item.folder ? '' : size + ' · ') + time,'mobile'));
@@ -1276,39 +1533,296 @@ function batch(run) {
 }
 $('#move').onclick = () => batch(chooseDestination);
 $('#delete').onclick = () => batch(remove);
+
+// Directory navigation stays in this document. Each transfer keeps its original destination.
+function navigate() {
+  current = here();
+  $('#search').value = '';
+  $('#recursive').checked = false;
+  $('#search').placeholder = '搜索当前目录';
+  $('#notice').hidden = true;
+  init();
+  refresh();
+  window.scrollTo(0,0);
+}
+document.addEventListener('click', event => {
+  const a = event.target.closest('a[href]:not([download])');
+  if (!a || a.origin !== location.origin || event.button || event.defaultPrevented ||
+      event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+  event.preventDefault();
+  history.pushState({},'',a.href);
+  navigate();
+});
+window.addEventListener('popstate',navigate);
+
+const CHUNK = 16 * 1024 * 1024;
+const queue = [];
+const panel = $('#transfers');
+let active = null;
+const running = job => job.state === 'active';
+const pausable = job => running(job) || job.state === 'waiting';
+const resumable = job => job.state === 'paused' || job.state === 'failed';
+function percent(n,total,done) {
+  return done ? 100 : total ? Math.min(99,Math.floor(n * 100 / total)) : 0;
+}
+function duration(seconds) {
+  const n = Math.ceil(seconds);
+  if (n < 60) return n + ' 秒';
+  if (n < 3600) return Math.floor(n/60) + ' 分 ' + n%60 + ' 秒';
+  return Math.floor(n/3600) + ' 小时 ' + Math.floor(n/60)%60 + ' 分';
+}
+function drawSummary() {
+  panel.hidden = !queue.length;
+  if (!queue.length) return;
+  const total = queue.reduce((n,j) => n + j.file.size,0);
+  const sent = queue.reduce((n,j) => n + j.sent,0);
+  const completed = queue.filter(j => j.state === 'done').length;
+  const finished = completed === queue.length;
+  const pct = percent(sent,total,finished);
+  $('#jobCount').textContent = completed + ' / ' + queue.length;
+  $('#amount').textContent = bytes(sent) + ' / ' + bytes(total);
+  $('#transferProgress').value = pct;
+  $('#ratio').textContent = pct + '%';
+  const speed = active && running(active) && active.speed;
+  $('#rate').textContent = speed ? '↑ ' + bytes(speed) + '/s' :
+    finished ? '全部上传完成' : active?.detail || (queue.some(j => j.state === 'failed') ? '有任务需要重试' : '已暂停');
+  $('#eta').textContent = speed && sent < total && !queue.some(resumable) ?
+    '预计剩余 ' + duration((total-sent)/speed) : '';
+  $('#pauseAll').disabled = !queue.some(pausable);
+  $('#resumeAll').disabled = !queue.some(resumable);
+  $('#clearDone').disabled = !completed;
+}
+function draw(job) {
+  const done = job.state === 'done';
+  const pct = percent(job.sent,job.file.size,done);
+  job.row.dataset.state = job.state;
+  job.bar.value = pct;
+  job.status.textContent = job.detail;
+  job.info.textContent = bytes(job.sent) + ' / ' + bytes(job.file.size) + ' · ' + pct + '%';
+  job.toggle.hidden = !pausable(job) && !resumable(job);
+  job.toggle.textContent = job.state === 'failed' ? '重试' : resumable(job) ? '继续' : '暂停';
+  job.cancel.hidden = done || job.state === 'finishing' || job.state === 'canceling';
+  drawSummary();
+}
+function change(job,state,detail) {
+  job.state = state;
+  job.detail = detail;
+  job.speed = 0;
+  draw(job);
+}
+function stop(job) {
+  if (!pausable(job)) return;
+  job.sent = job.offset;
+  change(job,'paused','已暂停 · 已保留完整分片');
+  job.abort?.();
+}
+function resume(job) {
+  if (!resumable(job)) return;
+  change(job,'waiting','等待上传');
+  pump();
+}
+function discard(job) {
+  queue.splice(queue.indexOf(job),1);
+  job.row.remove();
+  drawSummary();
+}
+async function cancel(job) {
+  if (!confirm('取消上传“' + job.file.name + '”并清除已上传的分片？')) return;
+  change(job,'canceling','正在取消…');
+  job.abort?.();
+  try {
+    if (job.id) await send(job,'cancel',null);
+    discard(job);
+  } catch {
+    change(job,'failed','取消未确认，请联网后重新取消');
+  }
+}
+function fold(value) {
+  panel.classList.toggle('folded',value);
+  $('#fold').textContent = value ? '展开' : '收起';
+  $('#fold').setAttribute('aria-expanded',String(!value));
+}
+$('#fold').onclick = () => fold(!panel.classList.contains('folded'));
+$('#pauseAll').onclick = () => queue.forEach(stop);
+$('#resumeAll').onclick = () => queue.forEach(resume);
+$('#clearDone').onclick = () => queue.filter(j => j.state === 'done').forEach(discard);
+
+function addFiles(files) {
+  if (!files.length) return;
+  if (!window.crypto?.subtle) return notice('浏览器无法校验文件',['请用 HTTPS 打开网盘，或使用支持 Web Crypto 的浏览器。']);
+  fold(false);
+  for (const file of files) {
+    const job = {file,dir:current,sent:0,offset:0,hashes:[],row:element('div','','job')};
+    job.toggle = button('暂停',null,() => resumable(job) ? resume(job) : stop(job),'plain link');
+    job.cancel = button('取消',null,() => cancel(job),'plain danger');
+    const controls = element('div','','bar');
+    controls.append(job.toggle,job.cancel);
+    const heading = element('div','','between');
+    heading.append(element('strong',file.name),controls);
+    job.info = element('small');
+    job.bar = element('progress');
+    job.bar.max = 100;
+    job.bar.setAttribute('aria-label',file.name);
+    job.status = element('span','','status');
+    job.row.append(heading,element('small','/' + current),job.bar,job.info,job.status);
+    $('#jobList').append(job.row);
+    queue.push(job);
+    change(job,'waiting','等待上传');
+  }
+  pump();
+}
 $('#upload').onclick = () => $('#files').click();
-function uploadOne(file) {
+$('#files').onchange = event => {
+  addFiles(Array.from(event.target.files));
+  event.target.value = '';
+};
+window.addEventListener('dragover',event => {
+  if (!event.dataTransfer.types.includes('Files')) return;
+  event.preventDefault();
+  if (!dialog.open) $('#dropZone').hidden = false;
+});
+window.addEventListener('dragleave',event => {
+  if (!event.relatedTarget) $('#dropZone').hidden = true;
+});
+window.addEventListener('drop',event => {
+  event.preventDefault();
+  $('#dropZone').hidden = true;
+  if (dialog.open) return;
+  if (Array.from(event.dataTransfer.items).some(i => i.webkitGetAsEntry?.()?.isDirectory))
+    return notice('请选择文件',['暂不支持拖入整个文件夹']);
+  addFiles(Array.from(event.dataTransfer.files));
+});
+
+function progress(job,loaded) {
+  if (!running(job)) return;
+  job.sent = job.offset + loaded;
+  const now = performance.now();
+  if (now - job.sampleTime >= 450) {
+    const speed = (job.sent - job.sampleBytes) * 1000 / (now - job.sampleTime);
+    job.speed = job.speed ? job.speed * .7 + speed * .3 : speed;
+    job.sampleTime = now;
+    job.sampleBytes = job.sent;
+  }
+  draw(job);
+}
+function send(job,action,body) {
   return new Promise((resolve,reject) => {
+    const query = new URLSearchParams({transfer:action});
+    if (action !== 'start') query.set('id',job.id);
+    if (action === 'chunk') query.set('index',Math.floor(job.offset / CHUNK));
     const xhr = new XMLHttpRequest();
-    xhr.open('POST', url(current) + '?upload=' + encodeURIComponent(file.name));
-    xhr.setRequestHeader('X-SimpleCloud','1');
+    xhr.open('POST',url(job.dir) + '?' + query);
     xhr.responseType = 'json';
-    xhr.upload.onprogress = e => {
-      if (e.lengthComputable) $('progress').value = e.loaded / e.total * 100;
+    xhr.setRequestHeader('X-SimpleCloud','1');
+    let timeout;
+    function watchdog() {
+      clearTimeout(timeout);
+      timeout = setTimeout(() => xhr.abort(),action === 'finish' ? 600000 : 90000);
+    }
+    const abort = () => xhr.abort();
+    job.abort = abort;
+    xhr.onloadend = () => {
+      clearTimeout(timeout);
+      if (job.abort === abort) job.abort = null;
     };
-    xhr.onload = () => xhr.status === 200 && xhr.response?.ok ? resolve()
-      : reject(new Error(xhr.response?.error || '上传失败，HTTP ' + xhr.status));
-    xhr.onerror = () => reject(new Error('网络连接中断'));
-    xhr.send(file);
+    if (action === 'chunk') xhr.upload.onprogress = e => { watchdog(); progress(job,e.loaded); };
+    xhr.onload = () => {
+      if (xhr.status === 200 && xhr.response) return resolve(xhr.response);
+      const error = new Error(xhr.response?.error || '服务器响应异常 (HTTP ' + xhr.status + ')');
+      error.retry = xhr.status >= 500 || [408,429].includes(xhr.status);
+      reject(error);
+    };
+    xhr.onerror = xhr.onabort = () => reject(Object.assign(new Error('网络中断'),{retry:true}));
+    watchdog();
+    xhr.send(body);
   });
 }
-$('#files').onchange = async event => {
-  const files = Array.from(event.target.files);
-  if (!files.length) return;
-  const errors = [];
-  $('#upload').disabled = true;
-  $('#uploadBox').hidden = false;
-  for (const [index,file] of files.entries()) {
-    $('progress').value = 0;
-    $('#uploadStatus').textContent = '正在上传 ' + (index + 1) + '/' + files.length + ' · ' + file.name;
-    try { await uploadOne(file); } catch (error) { errors.push(file.name + ' · ' + error.message); }
+function waitForRetry(job,delay) {
+  return new Promise(resolve => {
+    const timer = setTimeout(wake,delay);
+    function wake() {
+      clearTimeout(timer);
+      window.removeEventListener('online',wake);
+      job.abort = null;
+      resolve();
+    }
+    job.abort = wake;
+    window.addEventListener('online',wake);
+  });
+}
+async function reliable(job,action,body) {
+  const state = job.state;
+  for (let attempt = 0; job.state === state; attempt++) {
+    try {
+      const result = await send(job,action,body);
+      if (job.state !== state) throw new Error('已停止');
+      return result;
+    } catch (error) {
+      if (job.state !== state || !error.retry || (navigator.onLine && attempt >= 5)) throw error;
+      job.sent = job.offset;
+      change(job,state,navigator.onLine ? '网络异常，正在重试 ' + (attempt+1) + '/5' : '等待网络恢复…');
+      await waitForRetry(job,Math.min(16000,1000 * 2 ** attempt));
+      while (job.state === state && !navigator.onLine) await waitForRetry(job,16000);
+      job.sampleTime = performance.now();
+      job.sampleBytes = job.offset;
+      if (job.state === state) change(job,state,'正在重试…');
+    }
   }
-  $('#uploadBox').hidden = true;
-  $('#upload').disabled = false;
-  $('#files').value = '';
-  await refresh();
-  notice('上传成功 ' + (files.length - errors.length) + ' 项' + (errors.length ? '，失败 ' + errors.length + ' 项' : ''),errors);
-};
+  throw new Error('已停止');
+}
+async function upload(job) {
+  const file = job.file;
+  change(job,'active','正在识别文件…');
+  // Hash one slice at a time. The complete manifest distinguishes same-name, same-size files.
+  while (job.hashes.length * CHUNK < file.size) {
+    const offset = job.hashes.length * CHUNK;
+    const buffer = await file.slice(offset,offset+CHUNK).arrayBuffer();
+    const hash = await crypto.subtle.digest('SHA-256',buffer);
+    if (!running(job)) return;
+    job.hashes.push(Array.from(new Uint8Array(hash),n => n.toString(16).padStart(2,'0')).join(''));
+    change(job,'active','正在校验本地文件 ' + Math.min(100,Math.floor(job.hashes.length*CHUNK*100/file.size)) + '%');
+  }
+  const start = await reliable(job,'start',JSON.stringify({name:file.name,size:file.size,hashes:job.hashes}));
+  job.id = start.id;
+  job.sampleTime = performance.now();
+  job.sent = job.sampleBytes = job.offset = start.offset;
+  let complete = start.complete;
+  while (job.offset < file.size && running(job)) {
+    const count = Math.ceil(file.size / CHUNK);
+    job.detail = (start.offset ? '断点续传' : '正在上传') + ' · 分片 ' + (job.offset/CHUNK+1) + '/' + count;
+    draw(job);
+    const chunk = file.slice(job.offset,job.offset+CHUNK);
+    const response = await reliable(job,'chunk',chunk);
+    if (!(response.offset > job.offset && response.offset <= file.size)) throw new Error('分片进度异常，请重试');
+    job.offset = job.sent = response.offset;
+    complete = response.complete;
+  }
+  if (!running(job)) return;
+  if (!complete) {
+    change(job,'finishing','正在校验服务器文件…');
+    await reliable(job,'finish',null);
+  }
+  change(job,'done', start.complete ? '文件已存在，内容一致' : '已完成 · 校验通过');
+}
+async function pump() {
+  if (active) return;
+  const job = queue.find(j => j.state === 'waiting');
+  if (!job) return;
+  active = job;
+  try {
+    await upload(job);
+  } catch (error) {
+    if (running(job) || job.state === 'finishing') {
+      job.sent = job.offset;
+      change(job,'failed',error.message);
+    }
+  } finally {
+    active = null;
+    if (job.state === 'done' && !selected.size && !dialog.open) refresh();
+    drawSummary();
+    pump();
+  }
+}
 init();
 refresh();
 </script>

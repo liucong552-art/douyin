@@ -1,5 +1,6 @@
 """Linux integration tests for the exact SimpleCloud payload in the one-line installer."""
 import base64
+import hashlib
 import http.client
 import json
 import os
@@ -28,6 +29,7 @@ class SimpleCloudTest(unittest.TestCase):
             (base / filename).write_text(payload, encoding="utf-8")
         with patch.dict(os.environ, CLOUD_USER="test", CLOUD_PASS="local", CLOUD_ROOT=str(cls.root)):
             app = runpy.run_path(str(base / "simplecloud.py"))
+        cls.app = app
         cls.server = app["ThreadingHTTPServer"](("127.0.0.1", 0), app["Handler"])
         cls.addClassCleanup(cls.server.server_close)
         threading.Thread(target=cls.server.serve_forever, daemon=True).start()
@@ -61,6 +63,81 @@ class SimpleCloudTest(unittest.TestCase):
 
     def batch(self, action, items, **options):
         return self.request(self.url, dict(action=action, items=items, **options))["results"]
+
+    def begin(self, *chunks, name="视频.mp4", status=200):
+        body = dict(name=name, size=sum(map(len, chunks)),
+                    hashes=[hashlib.sha256(c).hexdigest() for c in chunks])
+        return self.request(self.url + "?transfer=start", body, status=status)
+
+    def send(self, key, action, index=0, data=b"", status=200):
+        return self.request(f"{self.url}?transfer={action}&id={key}&index={index}", data, status=status)
+
+    def test_resume_and_duplicate_acknowledgements(self):
+        chunk = b"a" * self.app["CHUNK"]
+        key = self.begin(chunk, b"end")["id"]
+        self.send(key, "chunk", 1, b"end", 400)
+        self.send(key, "chunk", 0, chunk)
+        self.assertEqual(self.send(key, "chunk", 0, chunk)["offset"], len(chunk))
+        self.assertEqual(self.items(), [])
+        self.send(key, "finish", status=400)
+        resumed = self.begin(chunk, b"end")
+        self.assertEqual(resumed, dict(id=key, offset=len(chunk)))
+        self.send(key, "chunk", 1, b"end")
+        self.assertTrue(self.send(key, "finish")["complete"])
+        self.assertTrue(self.send(key, "finish")["complete"])
+        self.assertTrue(self.begin(chunk, b"end")["complete"])
+        self.assertEqual((self.folder / "视频.mp4").read_bytes(), chunk + b"end")
+
+    def test_integrity_before_upload_and_publication(self):
+        key = self.begin(b"one")["id"]
+        self.send(key, "chunk", 0, b"two", 400)
+        self.assertEqual(self.begin(b"one")["offset"], 0)
+        self.send(key, "chunk", 0, b"one")
+        self.assertNotEqual(self.begin(b"two")["id"], key)
+        (self.app["STAGING"] / (key + ".part")).write_bytes(b"bad")
+        self.send(key, "finish", status=400)
+        self.assertEqual(self.items(), [])
+        self.assertEqual(self.begin(b"one")["offset"], 0)
+
+    def test_late_name_conflict_and_empty_file(self):
+        key = self.begin(b"new")["id"]
+        self.send(key, "chunk", 0, b"new")
+        dest = self.folder / "视频.mp4"
+        dest.write_bytes(b"old")
+        self.send(key, "finish", status=409)
+        self.begin(b"new", status=409)
+        self.assertEqual(dest.read_bytes(), b"old")
+        self.send(self.begin(name="empty")["id"], "finish")
+        self.assertEqual((self.folder / "empty").stat().st_size, 0)
+
+    def test_cancel_expiry_and_private_staging(self):
+        key = self.begin(b"abc")["id"]
+        self.send(key, "chunk", 0, b"abc")
+        self.send(key, "cancel")
+        self.send(key, "cancel")
+        self.assertEqual(self.begin(b"abc")["offset"], 0)
+        self.send(key, "chunk", 0, b"abc")
+        stage = self.app["STAGING"]
+        self.assertNotIn(stage.name, [i["path"] for i in self.request("/?api=list")["items"]])
+        self.request("/" + stage.name + "/" + key + ".part", status=400)
+        self.app["clean_transfers"]()
+        self.assertEqual(self.begin(b"abc")["offset"], 3)
+        for suffix in (".part", ".json"):
+            os.utime(stage / (key + suffix), (1, 1))
+        self.app["clean_transfers"]()
+        self.assertFalse((stage / (key + ".part")).exists())
+        self.assertFalse((stage / (key + ".json")).exists())
+
+    def test_transfer_is_bound_to_original_directory(self):
+        key = self.begin(b"abc")["id"]
+        self.request("/?transfer=chunk&id=" + key + "&index=0", b"abc", status=400)
+        self.send(key, "chunk", 0, b"abc")
+        self.folder.rename(self.folder.with_name("renamed"))
+        self.folder.mkdir()
+        self.send(key, "finish", status=400)
+        self.assertEqual(self.items(), [])
+        self.begin(b"abc", name="bad.part", status=400)
+        self.begin(b"abc", name="../bad", status=400)
 
     def test_page_and_auth(self):
         self.request("/", auth=False, status=401)
