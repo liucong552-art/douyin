@@ -1,5 +1,6 @@
 """Linux integration tests for the exact SimpleCloud payload in the one-line installer."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.client
 import json
@@ -75,18 +76,65 @@ class SimpleCloudTest(unittest.TestCase):
     def test_resume_and_duplicate_acknowledgements(self):
         chunk = b"a" * self.app["CHUNK"]
         key = self.begin(chunk, b"end")["id"]
-        self.send(key, "chunk", 1, b"end", 400)
+        self.send(key, "chunk", 2, b"end", 400)
         self.send(key, "chunk", 0, chunk)
         self.assertEqual(self.send(key, "chunk", 0, chunk)["offset"], len(chunk))
         self.assertEqual(self.items(), [])
         self.send(key, "finish", status=400)
         resumed = self.begin(chunk, b"end")
-        self.assertEqual(resumed, dict(id=key, offset=len(chunk)))
+        self.assertEqual(resumed, dict(id=key, offset=len(chunk), received=[0]))
         self.send(key, "chunk", 1, b"end")
         self.assertTrue(self.send(key, "finish")["complete"])
         self.assertTrue(self.send(key, "finish")["complete"])
         self.assertTrue(self.begin(chunk, b"end")["complete"])
         self.assertEqual((self.folder / "视频.mp4").read_bytes(), chunk + b"end")
+
+    def test_sparse_resume_only_sends_missing_chunks(self):
+        with patch.dict(self.app["transfer"].__globals__, CHUNK=4):
+            chunks = [b"aaaa", b"bbbb", b"cccc", b"z"]
+            key = self.begin(*chunks)["id"]
+            self.assertEqual(self.send(key, "chunk", 3, chunks[3])["offset"], 0)
+            self.send(key, "chunk", 1, chunks[1])
+            self.send(key, "finish", status=400)
+            self.assertEqual(self.begin(*chunks)["received"], [1, 3])
+            self.assertEqual(self.send(key, "chunk", 0, chunks[0])["offset"], 8)
+            self.assertEqual(self.begin(*chunks)["offset"], 8)
+            self.assertEqual(self.send(key, "chunk", 2, chunks[2])["offset"], 13)
+            self.send(key, "finish")
+            self.assertEqual((self.folder / "视频.mp4").read_bytes(), b"".join(chunks))
+
+    def test_concurrent_duplicates_and_repair(self):
+        with patch.dict(self.app["transfer"].__globals__, CHUNK=4096):
+            chunks = [bytes([n]) * 4096 for n in range(8)] + [b"tail"]
+            key = self.begin(*chunks)["id"]
+            order = [8, 6, 7, 1, 0, 4, 8, 2, 3, 5, 6, 5]
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                answers = pool.map(lambda i: self.send(key, "chunk", i, chunks[i]), order)
+                self.assertEqual([a["index"] for a in answers], order)
+            self.assertEqual(self.begin(*chunks)["received"], list(range(9)))
+            with (self.app["STAGING"] / (key + ".part")).open("r+b") as part:
+                part.seek(4096)
+                part.write(b"bad")
+            self.send(key, "finish", status=400)
+            self.assertEqual(self.begin(*chunks)["received"], [0, 2, 3, 4, 5, 6, 7, 8])
+            self.send(key, "chunk", 1, chunks[1])
+            self.send(key, "finish")
+            self.assertEqual((self.folder / "视频.mp4").read_bytes(), b"".join(chunks))
+
+    def test_upgrade_from_append_only_upload(self):
+        with patch.dict(self.app["transfer"].__globals__, CHUNK=4):
+            chunks = [b"aaaa", b"bbbb", b"zz"]
+            key = self.begin(*chunks)["id"]
+            record = self.app["STAGING"] / (key + ".json")
+            meta = json.loads(record.read_bytes())
+            del meta["received"]
+            record.write_text(json.dumps(meta))
+            record.with_suffix(".part").write_bytes(b"aaaab")
+            self.assertEqual(self.begin(*chunks)["received"], [0])
+            self.send(key, "chunk", 2, chunks[2])
+            self.send(key, "chunk", 1, chunks[1])
+            self.send(key, "finish")
+            self.assertEqual((self.folder / "视频.mp4").read_bytes(), b"".join(chunks))
 
     def test_integrity_before_upload_and_publication(self):
         key = self.begin(b"one")["id"]

@@ -518,7 +518,7 @@ EXPIRY = 7 * 86400
 STAGING = Path(ROOT) / RESERVED
 STAGE_INIT = threading.Lock()
 TRANSFER_LOCKS = [threading.Lock() for _ in range(64)]
-READERS = threading.BoundedSemaphore(4)
+READERS = threading.BoundedSemaphore(6)
 
 
 def staging():
@@ -604,33 +604,56 @@ def manifest(current, body):
     return dict(directory=current, folder=identity, name=leaf, size=size, hashes=hashes)
 
 
-def append_chunk(part, meta, index, data):
+def received_chunks(part, meta):
+    if not part.exists():
+        return set()
+    if "received" in meta:
+        return set(meta["received"])
+    # V1.1.1 only appended in order. A partial trailing chunk must be sent again.
+    size = part.stat().st_size
+    return set(range(len(meta["hashes"]) if size == meta["size"] else size // CHUNK))
+
+
+def prefix(meta, received):
+    # Old clients still use the contiguous prefix. Sparse file length is not progress.
+    index = 0
+    while index in received:
+        index += 1
+    return min(index * CHUNK, meta["size"])
+
+
+def write_chunk(part, record, meta, index, data):
     hashes = meta["hashes"]
     start = index * CHUNK
     if not 0 <= index < len(hashes) or len(data) != min(CHUNK, meta["size"] - start):
         raise ValueError("上传分片长度或编号无效")
     if hashlib.sha256(data).hexdigest() != hashes[index]:
         raise ValueError("分片校验失败，请重新选择原文件")
-    with part.open("r+b") as out:
-        size = out.seek(0, os.SEEK_END)
-        if start > size:
-            raise ValueError("上传进度不一致，请点击重试")
-        if size < start + len(data):
+    received = received_chunks(part, meta)
+    if index not in received:
+        with part.open("r+b") as out:
             out.seek(start)
             out.write(data)
             out.flush()
             os.fsync(out.fileno())
-    return {"offset": part.stat().st_size}
+        # The transfer lock covers both the positional write and the receipt update.
+        received.add(index)
+        meta["received"] = sorted(received)
+        save_meta(record, meta)
+    return {"index": index, "offset": prefix(meta, received)}
 
 
 def finish_transfer(part, record, meta):
     # Re-read the staged bytes before publication, including chunks from earlier sessions.
-    if part.stat().st_size != meta["size"]:
+    received = received_chunks(part, meta)
+    if len(received) != len(meta["hashes"]) or part.stat().st_size != meta["size"]:
         raise ValueError("还有分片未上传，请点击重试")
     with part.open("r+b") as source:
         for index, expected in enumerate(meta["hashes"]):
             if hashlib.sha256(source.read(CHUNK)).hexdigest() != expected:
-                source.truncate(index * CHUNK)
+                received.remove(index)
+                meta["received"] = sorted(received)
+                save_meta(record, meta)
                 raise ValueError("完整性校验失败，请重试以补传受影响的分片")
         info = os.fstat(source.fileno())
     # Save the receipt first so a lost final HTTP response can be retried safely.
@@ -687,16 +710,18 @@ def transfer(current, query, stream, length):
                 if published(fd, meta["name"], meta):
                     return dict(id=key, offset=meta["size"], complete=True)
             if action == "start":
-                size = part.stat().st_size if part.exists() else 0
-                offset = size if size == meta["size"] else size // CHUNK * CHUNK
-                if meta["size"] - offset > shutil.disk_usage(ROOT).free:
+                received = received_chunks(part, meta)
+                remaining = sum(min(CHUNK, meta["size"] - i * CHUNK)
+                                for i in range(len(meta["hashes"])) if i not in received)
+                if remaining > shutil.disk_usage(ROOT).free:
                     raise ValueError("磁盘可用空间不足")
                 part.touch(exist_ok=True)
+                initial["received"] = sorted(received)
                 save_meta(record, initial)
-                return dict(id=key, offset=offset)
+                return dict(id=key, offset=prefix(initial, received), received=initial["received"])
             record.touch()
             if action == "chunk":
-                return append_chunk(part, meta, int(query.get("index", "-1")), data)
+                return write_chunk(part, record, meta, int(query.get("index", "-1")), data)
             finish_transfer(part, record, meta)
             return {"complete": True}
 
@@ -867,6 +892,8 @@ h1{font-size:24px;line-height:1.45;margin:0;overflow-wrap:anywhere;letter-spacin
 #search{width:100%;padding-left:38px}
 #filters label{color:var(--gray);margin:0 auto 0 4px;white-space:nowrap}
 #sort{font-size:13px;padding:0 8px}
+#parallel{padding:0 6px;font-size:13px;color:#445574}
+#heading .bar{flex-wrap:wrap;justify-content:flex-end}
 #panel{background:white;border:1px solid var(--line);border-radius:14px;box-shadow:0 3px 8px #24467804}
 #tools{position:sticky;top:0;z-index:2;background:white;min-height:56px;border-bottom:1px solid var(--line);border-radius:14px 14px 0 0;padding:7px 19px;flex-wrap:wrap;gap:6px}
 #tools.selected,.selected{background:#f1f6ff}
@@ -976,6 +1003,8 @@ dialog label{justify-content:flex-start}
   #count{font-size:12px;margin-left:6px}
   #heading{flex-wrap:wrap;gap:10px}
   #heading .bar{gap:6px;margin-left:auto}
+  #parallel{font-size:12px;padding:0 3px}
+  #heading button{padding:0 7px;font-size:13px}
   button,.button{padding:0 10px;gap:4px}
   #filters{flex-wrap:wrap;margin:14px 0 10px;gap:6px}
   .search{flex:1 0 100%;max-width:none}
@@ -1027,6 +1056,12 @@ dialog label{justify-content:flex-start}
       <h1><span id="title">全部文件</span><span id="count"></span></h1>
       <div class="bar">
         <button id="mkdir" data-icon="newFolder">新建文件夹</button>
+        <select id="parallel" title="同时上传的分片数，切换后对后续分片生效" aria-label="上传并发数">
+          <option value="0">自动并发</option>
+          <option value="1">单路上传</option><option value="2">2 路并发</option>
+          <option value="3">3 路并发</option><option value="4">4 路并发</option>
+          <option value="5">5 路并发</option><option value="6">6 路并发</option>
+        </select>
         <button id="upload" class="primary" data-icon="upload">上传文件</button>
         <input type="file" multiple id="files" hidden>
       </div>
@@ -1558,6 +1593,22 @@ window.addEventListener('popstate',navigate);
 const CHUNK = 16 * 1024 * 1024;
 const queue = [];
 const panel = $('#transfers');
+const parallel = $('#parallel');
+const AUTO_LIMIT = 6;
+try { parallel.value = localStorage.getItem('cloud-parallel') || '0'; } catch {}
+if (!parallel.value) parallel.value = '0';
+parallel.onchange = () => {
+  try { localStorage.setItem('cloud-parallel',parallel.value); } catch {}
+};
+function capacity(job) {
+  if (Number(parallel.value)) return Number(parallel.value);
+  const net = navigator.connection;
+  if (net?.saveData || ['slow-2g','2g'].includes(net?.effectiveType)) return 1;
+  return job.auto;
+}
+function interrupt(job) {
+  for (const abort of [...job.aborters]) abort();
+}
 let active = null;
 const running = job => job.state === 'active';
 const pausable = job => running(job) || job.state === 'waiting';
@@ -1614,7 +1665,7 @@ function stop(job) {
   if (!pausable(job)) return;
   job.sent = job.offset;
   change(job,'paused','已暂停 · 已保留完整分片');
-  job.abort?.();
+  interrupt(job);
 }
 function resume(job) {
   if (!resumable(job)) return;
@@ -1629,7 +1680,7 @@ function discard(job) {
 async function cancel(job) {
   if (!confirm('取消上传“' + job.file.name + '”并清除已上传的分片？')) return;
   change(job,'canceling','正在取消…');
-  job.abort?.();
+  interrupt(job);
   try {
     if (job.id) await send(job,'cancel',null);
     discard(job);
@@ -1652,7 +1703,8 @@ function addFiles(files) {
   if (!window.crypto?.subtle) return notice('浏览器无法校验文件',['请用 HTTPS 打开网盘，或使用支持 Web Crypto 的浏览器。']);
   fold(false);
   for (const file of files) {
-    const job = {file,dir:current,sent:0,offset:0,hashes:[],row:element('div','','job')};
+    const job = {file,dir:current,sent:0,offset:0,hashes:[],row:element('div','','job'),
+                 aborters:new Set(),loaded:new Map(),auto:AUTO_LIMIT,stable:0};
     job.toggle = button('暂停',null,() => resumable(job) ? resume(job) : stop(job),'plain link');
     job.cancel = button('取消',null,() => cancel(job),'plain danger');
     const controls = element('div','','bar');
@@ -1693,23 +1745,24 @@ window.addEventListener('drop',event => {
   addFiles(Array.from(event.dataTransfer.files));
 });
 
-function progress(job,loaded) {
+function progress(job) {
   if (!running(job)) return;
-  job.sent = job.offset + loaded;
+  job.sent = job.offset;
+  for (const n of job.loaded.values()) job.sent += n;
   const now = performance.now();
   if (now - job.sampleTime >= 450) {
-    const speed = (job.sent - job.sampleBytes) * 1000 / (now - job.sampleTime);
+    const speed = Math.max(0,job.sent - job.sampleBytes) * 1000 / (now - job.sampleTime);
     job.speed = job.speed ? job.speed * .7 + speed * .3 : speed;
     job.sampleTime = now;
     job.sampleBytes = job.sent;
   }
   draw(job);
 }
-function send(job,action,body) {
+function send(job,action,body,index) {
   return new Promise((resolve,reject) => {
     const query = new URLSearchParams({transfer:action});
     if (action !== 'start') query.set('id',job.id);
-    if (action === 'chunk') query.set('index',Math.floor(job.offset / CHUNK));
+    if (action === 'chunk') query.set('index',index);
     const xhr = new XMLHttpRequest();
     xhr.open('POST',url(job.dir) + '?' + query);
     xhr.responseType = 'json';
@@ -1720,12 +1773,16 @@ function send(job,action,body) {
       timeout = setTimeout(() => xhr.abort(),action === 'finish' ? 600000 : 90000);
     }
     const abort = () => xhr.abort();
-    job.abort = abort;
+    job.aborters.add(abort);
     xhr.onloadend = () => {
       clearTimeout(timeout);
-      if (job.abort === abort) job.abort = null;
+      job.aborters.delete(abort);
     };
-    if (action === 'chunk') xhr.upload.onprogress = e => { watchdog(); progress(job,e.loaded); };
+    if (action === 'chunk') xhr.upload.onprogress = e => {
+      watchdog();
+      job.loaded.set(index,Math.min(e.loaded,body.size));
+      progress(job);
+    };
     xhr.onload = () => {
       if (xhr.status === 200 && xhr.response) return resolve(xhr.response);
       const error = new Error(xhr.response?.error || '服务器响应异常 (HTTP ' + xhr.status + ')');
@@ -1743,35 +1800,88 @@ function waitForRetry(job,delay) {
     function wake() {
       clearTimeout(timer);
       window.removeEventListener('online',wake);
-      job.abort = null;
+      job.aborters.delete(wake);
       resolve();
     }
-    job.abort = wake;
+    job.aborters.add(wake);
     window.addEventListener('online',wake);
   });
 }
-async function reliable(job,action,body) {
+async function reliable(job,action,body,index) {
   const state = job.state;
-  for (let attempt = 0; job.state === state; attempt++) {
+  const live = () => job.state === state && !job.stopping;
+  for (let attempt = 0; live(); attempt++) {
     try {
-      const result = await send(job,action,body);
-      if (job.state !== state) throw new Error('已停止');
+      const result = await send(job,action,body,index);
+      if (!live()) throw new Error('已停止');
       return result;
     } catch (error) {
-      if (job.state !== state || !error.retry || (navigator.onLine && attempt >= 5)) throw error;
-      job.sent = job.offset;
+      if (!live() || !error.retry || (navigator.onLine && attempt >= 5)) throw error;
+      if (action === 'chunk') {
+        job.loaded.delete(index);
+        job.auto = Math.max(1,Math.floor(job.auto/2));
+        job.stable = 0;
+        progress(job);
+      }
       change(job,state,navigator.onLine ? '网络异常，正在重试 ' + (attempt+1) + '/5' : '等待网络恢复…');
       await waitForRetry(job,Math.min(16000,1000 * 2 ** attempt));
-      while (job.state === state && !navigator.onLine) await waitForRetry(job,16000);
+      while (live() && !navigator.onLine) await waitForRetry(job,16000);
       job.sampleTime = performance.now();
-      job.sampleBytes = job.offset;
-      if (job.state === state) change(job,state,'正在重试…');
+      job.sampleBytes = job.sent;
+      if (live()) change(job,state,'正在重试…');
     }
   }
   throw new Error('已停止');
 }
+async function sendChunks(job,start) {
+  const received = new Set(start.received);
+  const count = job.hashes.length;
+  const pending = new Map();
+  const chunkSize = i => Math.min(CHUNK,job.file.size - i*CHUNK);
+  job.offset = 0;
+  for (const i of received) job.offset += chunkSize(i);
+  job.sent = job.sampleBytes = job.offset;
+  job.sampleTime = performance.now();
+  let next = 0;
+  try {
+    while (running(job) && received.size < count) {
+      while (pending.size < capacity(job) && next < count) {
+        const i = next++;
+        if (received.has(i)) continue;
+        const blob = job.file.slice(i*CHUNK,(i+1)*CHUNK);
+        pending.set(i,reliable(job,'chunk',blob,i).then(reply => {
+          if (reply.index !== i && !reply.complete) throw new Error('分片确认异常，请重试');
+          return i;
+        }));
+      }
+      job.detail = (start.received.length ? '断点续传' : '正在上传') + ' · ' + pending.size +
+                   ' 路 · 已确认 ' + received.size + '/' + count + ' 片';
+      progress(job);
+      const index = await Promise.race(pending.values());
+      pending.delete(index);
+      job.loaded.delete(index);
+      received.add(index);
+      job.offset += chunkSize(index);
+      if (++job.stable >= 4) {
+        job.stable = 0;
+        job.auto = Math.min(AUTO_LIMIT, job.auto+1);
+      }
+      progress(job);
+    }
+  } catch (error) {
+    if (running(job)) {
+      job.stopping = true;
+      interrupt(job);
+    }
+    await Promise.allSettled(pending.values());
+    throw error;
+  } finally {
+    job.loaded.clear();
+  }
+}
 async function upload(job) {
   const file = job.file;
+  job.stopping = false;
   change(job,'active','正在识别文件…');
   // Hash one slice at a time. The complete manifest distinguishes same-name, same-size files.
   while (job.hashes.length * CHUNK < file.size) {
@@ -1784,21 +1894,10 @@ async function upload(job) {
   }
   const start = await reliable(job,'start',JSON.stringify({name:file.name,size:file.size,hashes:job.hashes}));
   job.id = start.id;
-  job.sampleTime = performance.now();
-  job.sent = job.sampleBytes = job.offset = start.offset;
-  let complete = start.complete;
-  while (job.offset < file.size && running(job)) {
-    const count = Math.ceil(file.size / CHUNK);
-    job.detail = (start.offset ? '断点续传' : '正在上传') + ' · 分片 ' + (job.offset/CHUNK+1) + '/' + count;
-    draw(job);
-    const chunk = file.slice(job.offset,job.offset+CHUNK);
-    const response = await reliable(job,'chunk',chunk);
-    if (!(response.offset > job.offset && response.offset <= file.size)) throw new Error('分片进度异常，请重试');
-    job.offset = job.sent = response.offset;
-    complete = response.complete;
-  }
+  if (!start.complete) await sendChunks(job,start);
   if (!running(job)) return;
-  if (!complete) {
+  job.sent = job.offset = file.size;
+  if (!start.complete) {
     change(job,'finishing','正在校验服务器文件…');
     await reliable(job,'finish',null);
   }
